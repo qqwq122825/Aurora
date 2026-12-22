@@ -1,4 +1,4 @@
-# Aurora 0.35.3
+# Aurora 0.35.4
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -303,7 +303,18 @@ cat MeterLegacy/summary.json
 
 从 0.34.0 起，单文件 C++ 的 `--signature` 在优化前和优化后都必须唯一，并且仍是同一个 LLVM 定义。两个入口显示为相同签名时，即使其中之一随后被内联，也不能自动选中剩下的那个。可用 `--before-inline` 和 `--explain` 对比两个阶段，或运行 `./Aurora.command --signatures` 复现[冲突样例](Engine/Tests/Ambiguous.cpp)。直接编译时日志须含 `signatureChecked=1`；使用缓存插件时请先重新构建。此检查本身不改变内联策略。
 
-上述规则也适用于 Xcode 的 signature 模式和 C++ 源码的 `--audit`。Swift 和直接传入的 LLVM IR 只能检查收到的 IR，不能追溯优化前的签名。已有的多文件 `--library` 继续使用跨文件检查。
+上述规则也适用于 Xcode 的 signature 模式和 C++ 源码的 `--audit`。直接传入的 LLVM IR 只检查当前文件，不追溯优化前的签名。已有的多文件 `--library` 继续使用跨文件检查。
+
+**Swift 签名检查（0.35.4）**：给 Swift 源码指定 `--signature` 时，驱动额外编译一份关闭 SIL 性能优化、未经 LLVM 优化的 IR。早期清单和正常优化后的清单中，完整签名都必须唯一且对应同一个原始符号。找不到、重名或符号改变时不发布产物。正常编译仍使用 `-O`。单独的原始符号选择不走这条路径。
+
+~~~sh
+./Engine/swift-module macosx Twins SwiftEarly Engine/Tests/Ambiguous.swift --before-inline
+./Engine/swift-module macosx Twins SwiftLate Engine/Tests/Ambiguous.swift --explain
+~~~
+
+[冲突样例](Engine/Tests/Ambiguous.swift) 中的两个 ABI 名称在早期清单都显示为 `Twins.left(Swift.UInt32) -> Swift.UInt32`，优化后只剩一个，仍然拒绝按签名猜选。第一条查询只写入 `Scene.ll` 和 `Functions.txt`。签名构建、Swift 源码审计和 XCFramework 各平台共用检查；签名构建目录中的 `BeforeInline.txt` 保存早期清单。
+
+这是两次编译的原始符号对照，不是对任意源码声明的追踪；请保持输入稳定。早期 IR 仍可能缺少已被前端删除的定义。若 Swift 工具链不支持 `-emit-irgen` 或 `-disable-sil-perf-optzns`，早期查询和按签名构建会失败，不静默跳过检查。
 
 C++ 查询只生成 Module.ll 和 Functions.txt，不生成目标文件。签名对照在 Build/Functions.txt 中保留选择依据，在 summary.json 中分别记录 signature、symbol 和 changed。源码否定标记仍然有效。Xcode 的 C++ 接入见[签名模式](Xcode/README.md)。
 

@@ -4,7 +4,7 @@ set -euo pipefail
 export TOOLCHAINS=com.apple.dt.toolchain.XcodeDefault
 root=$(cd "$(dirname "$0")" && pwd -P)
 if [[ $# -lt 4 ]]; then
-    echo 'usage: Engine/swift-module SDK MODULE NEW_DIRECTORY FILE_OR_SOURCE_DIR [SYMBOL ... | --caller SYMBOL | --only SYMBOL | --signature TEXT | --rules FILE | --explain]' >&2
+    echo 'usage: Engine/swift-module SDK MODULE NEW_DIRECTORY FILE_OR_SOURCE_DIR [SYMBOL ... | --caller SYMBOL | --only SYMBOL | --signature TEXT | --rules FILE | --before-inline | --explain]' >&2
     exit 2
 fi
 sdk=$1; name=$2; out=$3; src=$4; shift 4
@@ -35,12 +35,64 @@ fi
 [[ ${#files[@]} -gt 0 ]] || { echo '请指定 Swift 文件或含 .swift 文件的源码目录' >&2; exit 2; }
 echo "module=$name sdk=$sdk sources=${#files[@]} target=$target"
 sys=$(xcrun --sdk "$sdk" --show-sdk-path)
-xcrun --sdk "$sdk" swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
-    -parse-as-library -sdk "$sys" -target "$target" -O -module-name "$name" \
-    -whole-module-optimization -enable-library-evolution -emit-module \
+common=(-swift-version 6 -strict-concurrency=complete -warnings-as-errors
+    -parse-as-library -sdk "$sys" -target "$target" -O -module-name "$name"
+    -whole-module-optimization -enable-library-evolution)
+# The normal build still uses -O. Take an independent inventory before SIL
+# performance passes and LLVM optimization, without changing that build.
+signature=
+for ((i=1; i<=$#; ++i)); do
+    case ${!i} in
+        --signature)
+            [[ -z $signature && $i -lt $# ]] || exit 2
+            j=$((i+1))
+            signature=${!j}
+            [[ -n $signature && $signature != *$'\n'* && $signature != *$'\t'* ]] || exit 2;;
+        --before-inline) [[ $# == 1 ]] || exit 2;;
+    esac
+done
+if [[ ${1:-} == --before-inline || -n $signature ]]; then
+    if [[ -z ${AURORA_PLUGIN:-} ]]; then
+        export AURORA_PLUGIN="$work/Aurora.bundle"
+        "$root/aurora" --build "$AURORA_PLUGIN"
+    fi
+    xcrun --sdk "$sdk" swiftc "${common[@]}" -Xfrontend -disable-sil-perf-optzns \
+        -emit-irgen "${files[@]}" -o "$work/Early.ll"
+    "$root/aurora" --before-inline "$work/Early.ll" > "$work/BeforeInline.txt"
+    if [[ -z $signature ]]; then
+        cat "$work/BeforeInline.txt"
+        mkdir "$out"
+        mv "$work/Early.ll" "$out/Scene.ll"
+        mv "$work/BeforeInline.txt" "$out/Functions.txt"
+        exit 0
+    fi
+fi
+xcrun --sdk "$sdk" swiftc "${common[@]}" -emit-module \
     -emit-module-path "$stage/$name.swiftmodule" \
     -emit-module-interface-path "$stage/interface/$name.swiftinterface" \
     -verify-emitted-module-interface -emit-ir "${files[@]}" -o "$stage/Scene.ll"
+if [[ -n $signature ]]; then
+    # Use the same LLVM definition inventory for both snapshots. Do not
+    # filter by eligibility, linkage, or whether the function has callers.
+    "$root/aurora" --before-inline "$stage/Scene.ll" > "$work/Optimized.txt"
+    python3 -I - "$signature" "$work/BeforeInline.txt" "$work/Optimized.txt" <<'PY'
+from pathlib import Path
+import sys
+
+def resolve(path, phase):
+    field = b'signature=' + sys.argv[1].encode()
+    rows = (line.split(b'\t') for line in Path(path).read_bytes().split(b'\n'))
+    names = [row[0] for row in rows if len(row) >= 4 and row[-1] == field]
+    if len(names) != 1:
+        problem = 'ambiguous signature' if names else 'no exact signature'
+        sys.exit(f'Aurora Swift: {problem} {phase} optimization')
+    return names[0]
+
+if resolve(sys.argv[2], 'before') != resolve(sys.argv[3], 'after'):
+    sys.exit('Aurora Swift: signature changed raw symbol during optimization')
+PY
+    mv "$work/BeforeInline.txt" "$stage/"
+fi
 if [[ $# -eq 0 || ( $# -eq 1 && ${1:-} == --explain ) ]]; then
     query=--list
     if [[ $# == 1 ]]; then query=--explain; fi

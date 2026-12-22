@@ -1,4 +1,4 @@
-AURORA   /   Swift + LLVM 21   ·   0.35.3
+AURORA   /   Swift + LLVM 21   ·   0.35.4
 适用于 macOS 的源码预览，独立实现，不是 Hikari 的完整移植版。
 
 01  只处理一个函数（推荐）
@@ -344,7 +344,8 @@ AURORA_FUNCTION(sub) AURORA_FUNCTION(sub_ops=mul+xor)。显式选择忽略正向
 从 --explain 复制 signature= 后的整段，包括空格和类型，不要复制等号。--signature 与 --only、--rules、--caller 互斥。
 支持驱动、--audit 和 Swift XCFramework。Xcode 自定义 C++ 规则可设 AURORA_MODE=signature，AURORA_FUNCTION 填完整签名。
 单文件 C++ 的 --signature 在优化前后都必须唯一并指向同一定义；不能靠内联消除歧义。
-Swift 和已有 LLVM IR 只核对当前 IR。普通 C、Objective-C 和无法识别的名称仍用 --only。
+Swift 源码的 --signature 额外生成早期 IR，两份清单必须各只有一个匹配项且原始符号相同。
+可用 --before-inline 查看早期清单。直接输入已有 LLVM IR 只核对当前 IR。普通 C、Objective-C 和无法识别的名称仍用 --only。
 若多个定义显示相同签名，即使其中一个不支持当前步骤或被否定标记禁用，也拒绝选择。请改用精确 IR 名称。
 --signature 不创建包装函数，不改变自动模式或规则文件的语法。更新 Aurora 后重新生成自己缓存的 AURORA_PLUGIN。
 

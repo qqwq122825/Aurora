@@ -96,6 +96,31 @@ def test(tmp):
         reject=bad, error='ambiguous signature')
     print('PASS signature identity: sdk=3 early=2 late=1 rejected=4 exact=3')
 
+    # The compatibility symbol and current Swift symbol display the same
+    # signature. Losing either to inlining must not silently resolve the tie.
+    twins = SRC/'Ambiguous.swift'
+    label = 'Twins.left(Swift.UInt32) -> Swift.UInt32'
+    for sdk in ('macosx', 'iphonesimulator', 'iphoneos'):
+        base = tmp/sdk/'Swift'
+        tool = ['./swift-module', sdk, 'Twins']
+        early = run(*tool, base/'Before', twins, '--before-inline')
+        late = run(*tool, base/'After', twins, '--explain')
+        require(early.count('\tsignature=' + label) == 2 and late.count('\tsignature=' + label) == 1,
+                'expected Swift ABI collision to disappear')
+        require({p.name for p in (base/'Before').iterdir()} == {'Scene.ll', 'Functions.txt'},
+                'early query published build products')
+        collision = base/'Ambiguous'
+        run(*tool, collision, twins, '--signature', label,
+            reject=collision, error='ambiguous signature before optimization')
+        raw = run(*tool, base/'Exact', twins, '--only', '$s5Twins4leftys6UInt32VADF')
+        require(raw.count(' source=only') == 1, 'exact Swift ABI name rejected')
+        entries = (base/'Readable/BeforeInline.txt').read_text().splitlines()
+        require([s.split('\t', 1)[0] for s in entries if s.endswith('\tsignature=' + SWIFT)]
+                == ['$s5Meter5scale_2bys6UInt64VAE_AEtF'], 'early Swift overload mismatch')
+    bad = tmp/'ambiguous-swift-audit'
+    run('../Aurora.command', '--audit', bad, '--source', twins, '--module', 'Twins',
+        '--signature', label, reject=bad, error='ambiguous signature before optimization')
+    print('PASS Swift signature identity: sdk=3 early=2 late=1 rejected=4 exact=3')
 
     # Two ABI variants display the same text. Neither may win by position.
     collision = tmp/'collision.ll'
