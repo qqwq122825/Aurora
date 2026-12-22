@@ -1,4 +1,4 @@
-AURORA   /   Swift + LLVM 21   ·   0.14.0
+AURORA   /   Swift + LLVM 21   ·   0.15.0
 适用于 macOS 的源码预览，独立实现，不是 Hikari 的完整移植版。
 
 01  只处理一个函数（推荐）
@@ -7,7 +7,7 @@ AURORA   /   Swift + LLVM 21   ·   0.14.0
 也可执行 ./Aurora.command --audit 新目录。需要 Apple Silicon Mac、Python 3 和下述编译环境。
 Plain/ 和 Only/ 分别保存静态库、链接后的独立客户端和目标函数汇编。
 检查同一优化输入的已定义函数集合，仅允许指定函数的 IR 函数体发生变化。
-表中比较的是机器指令，不是反编译器可读性评分，也不是加密强度。
+表中比较的是机器指令，不是反编译器可读性评分，也不是加密强度。自选函数对照见第 15 节。
 
 自己的 Swift 模块：先列出候选符号，选取单个完整 IR 名称，保留单引号：
   ./Engine/swift-module macosx AuroraScene Scan Sources/AuroraScene --explain
@@ -156,8 +156,8 @@ import AuroraScene。不应同时链接示例源码与同名二进制模块。�
 
 08  Xcode 工具链
 直接打开 Package.swift 运行 AuroraCheck 是原生对照，不会启用 Pass。
-「生成工具链.command」只在本目录生成 AuroraSwift14.xctoolchain，复用本机 Xcode。
-可直接执行 ./AuroraSwift14.xctoolchain/usr/bin/aurora-swift-check。
+「生成工具链.command」只在本目录生成 AuroraSwift15.xctoolchain，复用本机 Xcode。
+可直接执行 ./AuroraSwift15.xctoolchain/usr/bin/aurora-swift-check。
 不会安装或切换默认工具链；选中菜单也不会自动处理任意 App。
 
 09  Xcode 原生静态库工程
@@ -247,3 +247,19 @@ IR 和 Swift 驱动的开关写在选择器前；clang-module 也可以写在选
 按函数覆盖默认值。显式选择不继承源码正向参数；nosplit 始终优先。
 每段至少保留一条非 PHI、非终结指令，PHI 留在段首，末尾分支和后继 PHI 的前驱由 LLVM 更新。
 超过每函数 256 个新增块时构建失败，不发布部分产物。日志 splitNum 是每块限额，split 是全函数实际切点总数。
+
+15. 自选函数静态库对照（Apple Silicon Mac）
+  ./Aurora.command --audit MyAudit --source Engine/Tests/Partition.c --only level --passes split --split-num 2
+  ./Aurora.command --audit ObjCAudit --source Engine/Tests/Sensor.m --only '+[Sensor level:]' --passes sub
+  ./Aurora.command --audit CppAudit --source Engine/Tests/Pair.cpp --only _ZN10AuroraTest3mixEjj --passes sub
+
+--source 接受独立 C、C++、Objective-C 或 Objective-C++ 文件，或 Swift 文件及目录。
+Swift 必须额外给 --module 模块名；--only 使用完整 IR 符号，实例方法可写 --only='-[类名 方法名:]'。
+仅支持 --only 现有数值变换范围。--passes 可用 sub、split、fla、ssa 的合法组合，不新增函数。
+不支持任意工程链接选项，不自动读取项目依赖。目标被内联、消除、符号无法明确定位或其他函数 IR 变化时停止。
+默认不执行客户端。若明确添加 --run-client 独立测试源码，工具会编译同一客户端对象，分别链接两份静态库并运行。
+客户端必须来自可信来源、与模块同属 Swift 或 C 语言家族；Swift 顶层入口文件应叫 main.swift，其他文件用 @main。
+客户端未实际链接目标符号、两次运行的标准输出字节不一致、任一次退出非零或超过 60 秒都不会发布结果。
+命令会在本机执行，未提供沙箱；只使用可信输入。已有目录不覆盖。REPORT.md 是摘要，summary.json 记录
+IR、提取成员和目标指令的 SHA-256，commands.txt 包含命令和工具输出摘要。检查原始输出用 Plain/Only 下的 stdout.bin。
+符号区间可能包含填充，地址变化不一定是逻辑变化。不能仅用指令数判断可读性，也不能将未执行的静态检查当成功能验证。

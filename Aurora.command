@@ -1,8 +1,8 @@
 #!/bin/bash
 set -euo pipefail
-version=0.14.0
+version=0.15.0
 if [[ ${1:-} == --version ]]; then echo "aurora-swift-check $version"; exit 0; fi
-if [[ ${1:-} != --export && ${1:-} != --audit && $# -gt 1 ]]; then echo 'usage: Aurora.command [--version | --make-toolchain | --build-only | --plain | --numeric | --simd | --buffers | --split | --fw | --clang | --hikari-methods | --xcode | --audit NEW_DIRECTORY | --export NEW_DIRECTORY]' >&2; exit 2; fi
+if [[ ${1:-} != --export && ${1:-} != --audit && $# -gt 1 ]]; then echo 'usage: Aurora.command [--version | --make-toolchain | --build-only | --plain | --numeric | --simd | --buffers | --split | --fw | --clang | --hikari-methods | --xcode | --audit NEW_DIRECTORY [OPTIONS] | --export NEW_DIRECTORY]' >&2; exit 2; fi
 case ${1:-} in ''|--make-toolchain|--build-only|--plain|--numeric|--simd|--buffers|--split|--fw|--clang|--hikari-methods|--xcode|--audit|--export) ;; *) echo 'Unknown option' >&2; exit 2;; esac
 bin=$(cd "$(dirname "$0")" && pwd -P)
 root=$bin
@@ -10,8 +10,8 @@ if [[ "$(basename "$0")" == aurora-swift-check ]]; then root="$bin/../aurora"; f
 export TOOLCHAINS=com.apple.dt.toolchain.XcodeDefault
 apple() { /usr/bin/xcrun --toolchain "$TOOLCHAINS" "$@"; }
 if [[ ${1:-} == --audit ]]; then
-    [[ $# == 2 ]] || { echo 'usage: Aurora.command --audit NEW_DIRECTORY' >&2; exit 2; }
-    exec python3 "$root/Engine/audit-single.py" "$2"
+    shift
+    exec python3 "$root/Engine/audit-single.py" "$@"
 fi
 if [[ ${1:-} == --xcode ]]; then
     exec python3 "$root/Engine/verify-xcode.py"
@@ -50,7 +50,7 @@ fi
 "$swift" --version
 if [[ ${1:-} == --make-toolchain ]]; then
     [[ "$root" == "$bin" ]] || { echo '请从原始解压目录生成。' >&2; exit 2; }
-    dest="$root/AuroraSwift14.xctoolchain"
+    dest="$root/AuroraSwift15.xctoolchain"
     if [[ -e "$dest" || -L "$dest" ]]; then echo "目标已存在，未覆盖：$dest" >&2; exit 3; fi
     usr=$(cd "$(dirname "$swift")/.." && pwd -P)
     [[ -x "$usr/bin/clang" && -d "$usr/lib" ]] || { echo '找不到完整 Apple 工具链。' >&2; exit 4; }

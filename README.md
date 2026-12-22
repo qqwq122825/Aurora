@@ -1,4 +1,4 @@
-# Aurora 0.14.0
+# Aurora 0.15.0
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -21,6 +21,31 @@ Aurora 是独立实现，兼容 [Hikari 的部分函数标记](https://github.co
 ```
 
 最后一条命令需要 Apple Silicon Mac 和一个尚不存在的输出目录。打开 `SingleFunctionAudit/REPORT.md` 查看静态库、链接后程序和运行结果的对照。直接用 SwiftPM 打开 Package.swift 只会运行原生对照。
+
+## 核对自己的单个函数
+
+`--audit` 不带其他参数时仍运行内置 Swift 示例。指定 `--source` 与 `--only` 后，工具只编译所选源码、比较两份静态库；除非明确给出 `--run-client`，不会运行自定义模块或客户端。输出目录必须尚不存在。
+
+```sh
+# 同一份优化后 IR，单独拆分 level。检查静态库，不运行客户端。
+./Aurora.command --audit LevelAudit --source Engine/Tests/Partition.c \
+  --only level --passes split --split-num 2
+
+# 同一客户程序分别链接两份静态库，实际运行并逐字节比较标准输出。
+./Aurora.command --audit LevelRun --source Engine/Tests/Partition.c \
+  --only level --passes split --split-num 2 --run-client Engine/Tests/PartitionClient.c
+
+# Swift 必须指定模块名和完整 IR 名称。客户端须放在模块目录之外。
+./Aurora.command --audit SwiftAudit --source Engine/Tests/Metrics.swift --module Palette \
+  --only '$s7Palette8fitWidthys5Int32VAD_ADtF' --passes split --split-num 3 \
+  --run-client Engine/Tests/NumericClient.swift
+```
+
+只使用可信源码和客户端。运行环境为本机 macOS ARM64，**不在沙箱里运行**。`--run-client` 需要独立的测试源码，不接受预编译程序。自行编写的客户端应在结果不符时返回非零，不要向标准输出打印时间、随机数或地址。
+
+打开 `REPORT.md` 查看结论，或读取 `summary.json`。先看 `changed` 是否只有所选函数，再看 `comparison.archive.target_equal`：为 true 表示提取的目标符号指令字节相同，即使 IR 变化也不能算机器码变化。`runtime=not-run` 不是运行验证通过。命令、IR、原始静态库、提取的归档成员和反汇编都保留在输出目录中。报告包含本机路径与客户端输出，分享前请检查内容。
+
+可用 `python3 Engine/verify-audit.py` 复查 C、Swift、C++、Objective-C 和失败路径。
 
 ## Xcode 工程
 

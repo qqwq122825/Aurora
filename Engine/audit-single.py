@@ -1,159 +1,344 @@
 #!/usr/bin/env python3
-"""Compare two builds of Aurora's own sample from the same Swift IR, on arm64."""
-import hashlib, json, os, re, shlex, shutil, subprocess, sys, tempfile
+"""Compare one selected function before and after Aurora on Apple Silicon."""
+import argparse
+import hashlib
+import json
+import os
 from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-SYMBOL = '$s11AuroraScene12PreviewCurveV5levelys5UInt8Vs6UInt16VF'
-MACH = '_' + SYMBOL
 TOOLS = Path(os.environ.get('LLVM_ROOT', '/opt/homebrew/opt/llvm@21')) / 'bin'
+TARGET = 'arm64-apple-macosx13.0'
+DEMO = '$s11AuroraScene12PreviewCurveV5levelys5UInt8Vs6UInt16VF'
+CXX = {'.cc', '.cpp', '.cxx', '.mm'}
+CLANG = CXX | {'.c', '.m'}
+
 
 def require(test, why):
     if not test:
         raise RuntimeError(why)
 
+
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 
+
+def options():
+    p = argparse.ArgumentParser(prog='./Aurora.command --audit', allow_abbrev=False,
+                                description='Compare one numeric function, or run the bundled Swift demo.')
+    p.add_argument('out', type=Path, metavar='NEW_DIRECTORY')
+    p.add_argument('--source', type=Path, help='C-family file or Swift file/directory')
+    p.add_argument('--only', metavar='SYMBOL', help='exact IR name or printable Objective-C method')
+    p.add_argument('--module', help='required module name for Swift')
+    p.add_argument('--passes', help='comma-separated subset of sub,split,fla,ssa')
+    p.add_argument('--split-num', choices=[str(n) for n in range(1, 11)])
+    p.add_argument('--run-client', type=Path, metavar='TRUSTED_SOURCE',
+                   help='compile a trusted local test client once, then link and run it twice')
+    args = p.parse_args()
+    keys = [x.split('=', 1)[0] for x in sys.argv[1:] if x.startswith('--')]
+    if len(keys) != len(set(keys)):
+        p.error('provide each option only once')
+    args.out = args.out.absolute()
+    if os.path.lexists(args.out) or not args.out.parent.is_dir():
+        p.error('output must be a new directory under an existing parent')
+    args.demo = len(sys.argv) == 2
+    if args.demo:
+        args.source = ROOT/'Sources/AuroraScene'
+        args.module = 'AuroraScene'
+        args.only = DEMO
+        args.run_client = ROOT/'Sources/AuroraCheck/Client.swift'
+    if not args.source or not args.only or not args.only.isprintable():
+        p.error('custom audits require --source and one exact --only name')
+    args.source = args.source.resolve()
+    args.swift = args.source.is_dir() or args.source.suffix == '.swift'
+    if not args.source.is_dir() and not args.source.is_file():
+        p.error('source not found')
+    if args.swift:
+        if not re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', args.module or ''):
+            p.error('use --module NAME with a Swift source')
+    elif args.source.suffix not in CLANG or args.module is not None:
+        p.error('use a C-family source file without --module')
+    if args.run_client:
+        args.run_client = args.run_client.resolve()
+        if not args.run_client.is_file() or args.run_client.suffix not in (
+                {'.swift'} if args.swift else CLANG):
+            p.error('client must be a source file from the same language family')
+        if args.source == args.run_client or args.source in args.run_client.parents:
+            p.error('keep the client separate from the source module')
+    if args.passes is not None:
+        steps = args.passes.split(',')
+        if (not set(steps) <= {'sub', 'split', 'fla', 'ssa'} or
+                len(steps) != len(set(steps)) or {'fla', 'ssa'} <= set(steps)):
+            p.error('invalid single-function steps')
+        if args.split_num and 'split' not in steps:
+            p.error('--split-num needs split')
+    return args
+
+
 def definitions(path):
+    # LLVM prints both quoted Swift names and \01-prefixed Apple method labels.
     text = path.read_text()
-    return {m.group(1).strip('"'):m.group(0) for m in re.finditer(
-        r'^define [^\n]*?@("[^"]+"|[^ (]+)\([^\n]*\n.*?^\}',text,re.M|re.S)}
+    result = {}
+    for m in re.finditer(r'^define [^\n]*?@("[^"]+"|[^ (]+)\([^\n]*\n.*?^\}', text, re.M | re.S):
+        name = m[1].strip('"')
+        if name.startswith(r'\01'):
+            name = name[3:]
+        require(name not in result, 'ambiguous symbol: ' + name)
+        result[name] = m[0]
+    require(len(result) == len(re.findall(r'^define ', text, re.M)), 'incomplete IR symbol table')
+    return result
 
-def machine(file, prefix, run):
-    symbols = run('xcrun','nm','-n',file)
-    (prefix.parent / (prefix.name+'.symbols.txt')).write_text(symbols)
-    addresses = {n:int(a,16) for a,n in re.findall(r'(?m)^([a-f0-9]+) [Tt] (\S+)$',symbols)}
-    assembly = run(TOOLS/'llvm-objdump','-d',file)
-    words = {int(a,16):(word,op,tail) for a,word,op,tail in re.findall(
-        r'(?m)^[ \t]*([a-f0-9]+):[ \t]+([a-f0-9]{8})[ \t]+([\w.]+)([^\n]*)',assembly)}
-    require(MACH in addresses and words,'missing symbol or disassembly')
-    ends = sorted(set(addresses.values())|{max(words)+4})
-    def get(name):
-        start=addresses[name]
-        end=next(x for x in ends if x>start)
-        return [i for i in range(start,end,4) if i in words]
-    def raw(indices):
-        return b''.join(bytes.fromhex(words[i][0])[::-1] for i in indices)
-    indices=get(MACH)
-    require(indices and indices[0]==addresses[MACH],'missing first instruction')
-    require(indices[-1]-indices[0]+4==4*len(indices),'incomplete instruction range')
-    lines=[]; branches=0; backward=0; conditions=0; indirect=0
-    for i in indices:
-        bits,op,tail=words[i]
-        lines.append('%016x: %s  %s%s'%(i,bits,op,tail))
-        cond=op.startswith('b.') or op in ('cbnz','cbz','tbnz','tbz')
-        if cond or op=='b':
-            branches+=1
-            conditions+=int(cond)
-            destinations=re.findall(r'0x([0-9a-f]+)',tail.split('<')[0])
-            if destinations and int(destinations[-1],16)<i: backward+=1
-        if op=='br': indirect+=1
-    (prefix.parent/(prefix.name+'.target.asm')).write_text('\n'.join(lines)+'\n')
-    leafs={n:sha(raw(get(n))) for n in addresses if n.startswith('_$s11AuroraScene12PreviewCurve') and get(n)}
-    return {'instructions':len(indices),'bytes':4*len(indices),'branches':branches,
-            'conditional':conditions,'backward':backward,'indirect':indirect,
-            'sha256':sha(raw(indices)),'nearby':leafs}
 
-def audit(out):
-    os.environ['TOOLCHAINS']='com.apple.dt.toolchain.XcodeDefault'
-    for name in list(os.environ):
-        if name.startswith('AURORA_'): del os.environ[name]
-    log=out/'commands.txt'
-    def run(*args, binary=False):
-        p=subprocess.run(args,capture_output=True)
-        with log.open('a') as f:
-            print('$',shlex.join(map(str,args)),file=f)
-            print('exit',p.returncode,'stdout_bytes',len(p.stdout),'sha256',sha(p.stdout),file=f)
-            if not binary and len(p.stdout)<4000: print(p.stdout.decode(errors='replace'),file=f)
-            print('stderr:',p.stderr.decode(errors='replace'),file=f)
-        require(not p.returncode, p.stderr.decode(errors='replace') or str(args))
-        return p.stdout if binary else p.stdout.decode()
-    require(run('uname','-m').strip()=='arm64','Run this sample on an Apple Silicon Mac')
-    apple=run('xcrun','swiftc','--version').strip()
-    llvm=run(TOOLS/'llvm-config','--version').strip()
-    sdk=run('xcrun','--sdk','macosx','--show-sdk-path').strip()
-    target='arm64-apple-macosx13.0'
-    build=out/'Build'
-    stats=run(HERE/'swift-module','macosx','AuroraScene',build,ROOT/'Sources/AuroraScene','--only',SYMBOL)
-    require(stats.count('source=only')==1 and 'wrap=0' in stats and 'ssa=1' in stats,'unexpected selectors')
-    run(TOOLS/'opt','-S','-passes=verify',build/'Scene.ll','-o',build/'Normal.ll')
-    before=definitions(build/'Normal.ll'); after=definitions(build/'Result.ll')
-    require(before.keys()==after.keys() and len(before)>1,'function set changed')
-    changed=[name for name in before if before[name]!=after[name]]
-    require(changed==[SYMBOL],'unexpected function changes: '+repr(changed))
-    require(not re.search(r'=\s*alloca\b',after[SYMBOL]),'SSA reconstruction left temporary slots')
-    report={'symbol':SYMBOL,'defined':len(before),'changed':changed,'stats':stats,'builds':{}}
-    for kind in ('Plain','Only'):
-        folder=out/kind; folder.mkdir()
-        obj=folder/'AuroraScene.o'; archive=folder/'libAuroraScene.a'; exe=folder/'Client'
-        if kind=='Plain':
-            run('xcrun','--sdk','macosx','clang','-target',target,'-isysroot',sdk,'-O2','-Xclang',
-                '-disable-llvm-passes','-x','ir','-c',build/'Scene.ll','-o',obj)
-        else:
-            shutil.copy2(build/'Scene.o',obj)
-        run('xcrun','libtool','-static','-o',archive,obj)
-        extracted=run(TOOLS/'llvm-ar','p',archive,obj.name,binary=True)
-        require(extracted==obj.read_bytes(),'archive mismatch')
-        member=folder/'from-archive.o'; member.write_bytes(extracted)
-        run('xcrun','--sdk','macosx','swiftc','-parse-as-library','-swift-version','6','-target',target,
-            '-O','-I',build/'interface',ROOT/'Sources/AuroraCheck/Client.swift',archive,'-o',exe)
-        result=run(exe)
-        require('inputs=65536 mismatch=0 sum=10807296' in result,'bad output')
-        report['builds'][kind]={'archive':machine(member,folder/'archive',run),
-            'executable':machine(exe,folder/'linked',run),'stdout':result.strip(),
-            'archive_bytes':archive.stat().st_size,'executable_bytes':exe.stat().st_size}
-    a,b=report['builds'].values()
-    require(a['stdout']==b['stdout'],'output mismatch')
-    counts=[]
-    for layer in ('archive','executable'):
-        x=a[layer]; y=b[layer]
-        siblings=(set(x['nearby'])&set(y['nearby']))-{MACH}
-        same=sorted(n for n in siblings if x['nearby'][n]==y['nearby'][n])
-        copies=sorted(n for n in siblings if x['sha256']==y['nearby'][n])
-        report[layer+'_unchanged']=same
-        report[layer+'_other_matches']=copies
-        counts.append((layer,len(same),len(siblings),len(copies)))
-    (out/'summary.json').write_text(json.dumps(report,indent=2,ensure_ascii=False)+'\n')
-    md=['# Aurora 0.14.0 · 单函数静态对照','',
-        '对照目标：PreviewCurve.level(_:)。两组都保留 @inline(never)，从同一份优化后的 Swift IR 出发。只有 Only 应用局部选择。','',
-        '## 覆盖范围','',
-        '规范化后共 %d 个已定义函数，只有 1 个函数体发生变化，没有增加包装函数。'%len(before),
-        '静态库重新提取的目标文件与入库前逐字节相同。两组客户端均从静态库链接并实际运行。','',
-        '~~~text',SYMBOL,stats.strip(),a['stdout'],'~~~','',
-        '## 公开入口的 ARM64 指令','',
-        '|文件|构建|指令|字节|直接跳转|其中条件跳转|向低地址跳转|间接跳转|',
-        '|---|---|---:|---:|---:|---:|---:|---:|']
-    for layer,title in [('archive','静态库成员'),('executable','链接后程序')]:
-        for kind in ('Plain','Only'):
-            m=report['builds'][kind][layer]
-            md.append('|%s|%s|%d|%d|%d|%d|%d|%d|'%(title,kind,m['instructions'],m['bytes'],
-                m['branches'],m['conditional'],m['backward'],m['indirect']))
-    md+=['','原始路径直接执行位运算和条件选择；变换后的中间表示由状态分派连接基本块。']
-    x=a['executable'];y=b['executable']
-    if y['instructions']>x['instructions'] and y['backward']>x['backward']:
-        md+=['在本次构建中，跟踪目标函数需要阅读更多指令并追踪回跳，手工静态阅读更费力。']
+def machine(file, prefix, run, symbol, peers):
+    symbols = run('xcrun', 'nm', '-n', file)
+    prefix.with_suffix('.symbols.txt').write_text(symbols)
+    addresses = {}
+    for address, name in re.findall(r'(?m)^([a-f0-9]+) [Tt] (.+)$', symbols):
+        if name == symbol:
+            require(name not in addresses, 'ambiguous text symbol: ' + name)
+        addresses[name] = int(address, 16)
+    assembly = run(TOOLS/'llvm-objdump', '-d', file)
+    words = {int(a, 16): (word, op, tail) for a, word, op, tail in re.findall(
+        r'(?m)^[ \t]*([a-f0-9]+):[ \t]+([a-f0-9]{8})[ \t]+([\w.]+)([^\n]*)', assembly)}
+    require(symbol in addresses and words, 'missing text symbol or disassembly: ' + symbol)
+    ends = sorted(set(addresses.values()) | {max(words) + 4})
+    ranges = dict(zip(ends, ends[1:]))
+
+    def indices(name):
+        start = addresses[name]
+        return [i for i in range(start, ranges.get(start, start), 4) if i in words]
+
+    def digest(items):
+        return sha(b''.join(bytes.fromhex(words[i][0])[::-1] for i in items))
+
+    target = indices(symbol)
+    require(target and target[0] == addresses[symbol], 'missing first instruction')
+    require(ranges[target[0]] - target[0] == len(target) * 4, 'incomplete instruction range')
+    lines = []
+    branches = backward = conditions = indirect = 0
+    for i in target:
+        bits, op, tail = words[i]
+        lines.append('%016x: %s  %s%s' % (i, bits, op, tail))
+        cond = op.startswith('b.') or op in ('cbnz', 'cbz', 'tbnz', 'tbz')
+        if cond or op == 'b':
+            branches += 1
+            conditions += int(cond)
+            dest = re.findall(r'0x([0-9a-f]+)', tail.split('<')[0])
+            if dest and int(dest[-1], 16) < i:
+                backward += 1
+        if op == 'br':
+            indirect += 1
+    prefix.with_suffix('.target.asm').write_text('\n'.join(lines) + '\n')
+    nearby = {}
+    for name in sorted(peers & addresses.keys()):
+        items = indices(name)
+        if items:
+            nearby[name] = digest(items)
+    return dict(instructions=len(target), bytes=4*len(target), branches=branches,
+                conditional=conditions, backward=backward, indirect=indirect,
+                sha256=digest(target), nearby=nearby)
+
+
+def clang_source(path):
+    return ('clang++', '-std=c++17') if path.suffix in CXX else ('clang', '-std=c17')
+
+
+def build_ir(args, build, sdk, run):
+    env = {}
+    if args.passes:
+        env['AURORA_PASSES'] = args.passes
+    if args.split_num:
+        env['AURORA_SPLIT_NUM'] = str(args.split_num)
+    if args.swift:
+        log = run(HERE/'swift-module', 'macosx', args.module, build, args.source,
+                  '--only', args.only, settings=env)
     else:
-        md+=['本次构建没有同时增加指令数和向低地址跳转，不能据此认定静态阅读明显变难。']
-    md+=['这些指标不衡量反编译器输出、破解难度或耗时。符号仍可见，不是安全保证。','',
-        '## 对照与限制','']
-    for layer,n,total,copies in counts:
-        md+=['- %s：同类中可比的其他符号有 %d/%d 个指令字未变；与原目标完全一致的其他符号有 %d 个。'%(layer,n,total,copies)]
-    md+=['- 静态库文件：%d → %d 字节；客户端文件：%d → %d 字节。'%(a['archive_bytes'],b['archive_bytes'],a['executable_bytes'],b['executable_bytes']),
-         '- 指令范围为该符号到下一个不同地址的文本符号，不计重定位表，可能含填充。链接时地址变化可能影响其他函数的机器码。只对 IR 断言“仅一个函数变化”。',
-         '- 其他符号只核对 PreviewCurve 下同名的公开或内部文本符号，不能排除其他形式的内联、克隆和等价实现。',
-         '- 不用百分比估算“可读性下降”。逐条对照 Plain/linked.target.asm 和 Only/linked.target.asm。','',
-         '## 工具','',apple,'','LLVM '+llvm+'；macOS arm64，最低版本 13.0，Swift -O。']
-    (out/'REPORT.md').write_text('\n'.join(md)+'\n')
-    print('\n'.join(md))
+        build.mkdir()
+        compiler, dialect = clang_source(args.source)
+        run(TOOLS/compiler, dialect, '-target', TARGET, '-isysroot', sdk, '-O2',
+            '-I', HERE, '-emit-llvm', '-S', args.source, '-o', build/'Scene.ll')
+        log = run(HERE/'aurora', build/'Scene.ll', build/'Result.ll',
+                  '--only', args.only, settings=env)
+    require(log.count('source=only') == 1 and 'wrap=0' in log, 'unexpected selectors')
+    run(TOOLS/'opt', '-S', '-passes=verify', build/'Scene.ll', '-o', build/'Normal.ll')
+    before = definitions(build/'Normal.ll')
+    after = definitions(build/'Result.ll')
+    require(before.keys() == after.keys(), 'function set changed')
+    changed = [name for name in before if before[name] != after[name]]
+    require(changed == [args.only], 'unexpected function changes: ' + repr(changed))
+    if args.demo:
+        require('ssa=1' in log and len(before) > 1, 'unexpected sample pipeline')
+    if 'ssa=1' in log:
+        require(not re.search(r'=\s*alloca\b', after[args.only]), 'SSA left temporary slots')
+    return before, after, log
 
-if __name__=='__main__':
-    if len(sys.argv)!=2: raise SystemExit('usage: ./Aurora.command --audit NEW_DIRECTORY')
-    dest=Path(sys.argv[1]).absolute()
-    if os.path.lexists(dest): raise SystemExit('Output already exists')
-    with tempfile.TemporaryDirectory(dir=dest.parent, prefix='.audit.') as scratch:
-        work=Path(scratch)/'Static'; work.mkdir()
-        audit(work)
-        dest.mkdir()
-        for item in work.iterdir(): item.rename(dest/item.name)
+
+def link_command(args, build, sdk, run):
+    # A single client object is shared by both links. No implicit test execution
+    # for user modules: --run-client must identify a trusted local client.
+    path = args.run_client
+    obj = build/'Client.o'
+    if args.swift:
+        flags = ['xcrun', '--sdk', 'macosx', 'swiftc', '-target', TARGET, '-O']
+        mode = [] if path.name == 'main.swift' else ['-parse-as-library']
+        run(*flags, '-swift-version', '6', *mode, '-I', build/'interface', '-c', path, '-o', obj)
+        return [*flags, obj]
+    compiler, dialect = clang_source(path)
+    run('xcrun', compiler, dialect, '-target', TARGET, '-isysroot', sdk, '-O2',
+        '-I', HERE, '-c', path, '-o', obj)
+    suffixes = {path.suffix, args.source.suffix}
+    driver = 'clang++' if suffixes & CXX else 'clang'
+    libs = ['-lobjc'] if suffixes & {'.m', '.mm'} else []
+    return ['xcrun', driver, '-target', TARGET, '-isysroot', sdk, obj, *libs]
+
+
+def audit(args, out):
+    env = {k: v for k, v in os.environ.items() if not k.startswith('AURORA_')}
+    env['TOOLCHAINS'] = 'com.apple.dt.toolchain.XcodeDefault'
+
+    def run(*cmd, settings=None, binary=False, timeout=None):
+        settings = settings or {}
+        proc = subprocess.run(cmd, capture_output=True, env={**env, **settings}, timeout=timeout)
+        with (out/'commands.txt').open('a') as log:
+            print('$', shlex.join([f'{k}={v}' for k, v in settings.items()] + list(map(str, cmd))), file=log)
+            print('exit', proc.returncode, 'stdout_bytes', len(proc.stdout), 'sha256', sha(proc.stdout), file=log)
+            if not binary and len(proc.stdout) < 4000:
+                print(proc.stdout.decode(errors='replace'), file=log)
+            print('stderr:', proc.stderr.decode(errors='replace'), file=log)
+        require(not proc.returncode, proc.stderr.decode(errors='replace') or 'failed: ' + str(cmd[0]))
+        return proc.stdout if binary else proc.stdout.decode()
+
+    require(run('uname', '-m').strip() == 'arm64', 'requires an Apple Silicon Mac')
+    sdk = run('xcrun', '--sdk', 'macosx', '--show-sdk-path').strip()
+    llvm = run(TOOLS/'llvm-config', '--version').strip()
+    require(llvm.startswith('21.'), 'LLVM 21 required')
+    build = out/'Build'
+    before, after, stats = build_ir(args, build, sdk, run)
+    report = dict(schema=1, demo=args.demo, symbol=args.only, defined=len(before), changed=[args.only], stats=stats,
+                  target=TARGET, module=args.module, passes=args.passes, split_num=args.split_num,
+                  ir_sha256={label: sha(defs[args.only].encode()) for label, defs in
+                             [('Plain', before), ('Only', after)]},
+                  source=str(args.source), input_sha256=sha((build/'Scene.ll').read_bytes()),
+                  runtime='not-run', builds={}, comparison={}, llvm=llvm,
+                  apple=run('xcrun', 'swiftc' if args.swift else 'clang', '--version').strip())
+    # A \01 prefix on an Apple Objective-C method suppresses the usual "_".
+    def native(name):
+        return name if name.startswith(('+[', '-[')) else '_' + name
+
+    symbol = native(args.only)
+    peers = {native(n) for n in before if not args.demo or n.startswith('$s11AuroraScene12PreviewCurve')}
+    base = args.module or 'Module'
+    link = link_command(args, build, sdk, run) if args.run_client else None
+    results = []
+    for kind in ('Plain', 'Only'):
+        folder = out/kind
+        folder.mkdir()
+        obj = folder/(base+'.o')
+        archive = folder/('lib'+base+'.a')
+        ir = build/('Scene.ll' if kind == 'Plain' else 'Result.ll')
+        if args.swift and kind == 'Only':
+            shutil.copy2(build/'Scene.o', obj)
+        else:
+            run('xcrun', '--sdk', 'macosx', 'clang', '-target', TARGET, '-isysroot', sdk,
+                '-O2', '-Xclang', '-disable-llvm-passes', '-x', 'ir', '-c', ir, '-o', obj)
+        run('xcrun', 'libtool', '-static', '-o', archive, obj)
+        extracted = run(TOOLS/'llvm-ar', 'p', archive, obj.name, binary=True)
+        require(extracted == obj.read_bytes(), 'archive member mismatch')
+        member = folder/'from-archive.o'
+        member.write_bytes(extracted)
+        info = dict(archive=machine(member, folder/'archive', run, symbol, peers),
+                    archive_bytes=archive.stat().st_size, member_sha256=sha(extracted))
+        if link:
+            exe = folder/'Client'
+            run(*link, archive, '-o', exe)
+            info['executable'] = machine(exe, folder/'linked', run, symbol, peers)
+            info['executable_bytes'] = exe.stat().st_size
+            result = run(exe, binary=True, timeout=60)
+            results.append(result)
+            info['stdout'] = result.decode(errors='replace').strip()
+            info['stdout_sha256'] = sha(result)
+            (folder/'stdout.bin').write_bytes(result)
+            if args.demo:
+                require(b'inputs=65536 mismatch=0 sum=10807296' in result, 'unexpected demo output')
+        report['builds'][kind] = info
+    if link:
+        require(results[0] == results[1], 'client stdout differs between Plain and Only')
+        report['runtime'] = 'matched'
+        report['client_object_sha256'] = sha((build/'Client.o').read_bytes())
+    plain, only = report['builds'].values()
+    report['member_equal'] = plain['member_sha256'] == only['member_sha256']
+    for layer in (['archive', 'executable'] if link else ['archive']):
+        x, y = plain[layer], only[layer]
+        siblings = (set(x['nearby']) & set(y['nearby'])) - {symbol}
+        report[layer+'_unchanged'] = sorted(n for n in siblings if x['nearby'][n] == y['nearby'][n])
+        report[layer+'_other_matches'] = sorted(n for n in siblings if x['sha256'] == y['nearby'][n])
+        report['comparison'][layer] = dict(target_equal=x['sha256'] == y['sha256'],
+            instruction_delta=y['instructions'] - x['instructions'],
+            branch_delta=y['branches'] - x['branches'], comparable_neighbors=len(siblings))
+    (out/'summary.json').write_text(json.dumps(report, indent=2, ensure_ascii=False) + '\n')
+    render(out, report)
+
+
+def render(out, report):
+    plain, only = report['builds'].values()
+    comparison = report['comparison']
+    heading = '相同' if comparison['archive']['target_equal'] else '不同'
+    md = ['# Aurora 0.15.0 · 单函数静态对照', '',
+          f'**静态库中目标符号的指令字节{heading}。** 统一使用同一份优化后的 IR 和同一后端。',
+          f'共 {report["defined"]} 个原始函数定义，只有指定函数的 IR 发生变化，未增删函数。', '',
+          '~~~text', report['symbol'], report['stats'].strip(), '~~~', '',
+          '## ARM64 指令', '',
+          '|文件|构建|指令|字节|直接跳转|其中条件跳转|向低地址跳转|间接跳转|',
+          '|---|---|---:|---:|---:|---:|---:|---:|']
+    for layer, title in [('archive', '静态库成员'), ('executable', '链接后程序')]:
+        if layer not in comparison:
+            continue
+        for kind, info in report['builds'].items():
+            m = info[layer]
+            md.append('|%s|%s|%d|%d|%d|%d|%d|%d|' % (title, kind, m['instructions'], m['bytes'],
+                      m['branches'], m['conditional'], m['backward'], m['indirect']))
+    md += ['', '## 对照与限制', '']
+    for layer, delta in comparison.items():
+        n = len(report[layer+'_unchanged'])
+        status = '相同' if delta['target_equal'] else '不同'
+        label = '归档' if layer == 'archive' else '链接后'
+        md.append(f'- {label}：目标指令字节{status}。其他可比较的符号中，{n}/{delta["comparable_neighbors"]} 个的指令字节未变。')
+    member = '一致' if report['member_equal'] else '不同'
+    md += [f'- 两组归档重新提取的对象与各自入库前完全相同。两组对象之间的 SHA-256 {member}。',
+           f'- 静态库大小：{plain["archive_bytes"]} → {only["archive_bytes"]} 字节。']
+    if report['runtime'] == 'matched':
+        md += ['- 同一客户端对象分别链接两份归档，均退出 0，标准输出逐字节一致。仅覆盖客户端实际检查的输入。',
+               f'- 客户端大小：{plain["executable_bytes"]} → {only["executable_bytes"]} 字节。',
+               '']
+        if report['demo']:
+            md += ['~~~text', plain['stdout'][:2000], '~~~', '']
+        else:
+            md += ['- 完整输出保存在 Plain/stdout.bin 和 Only/stdout.bin（原始字节）以及 summary.json。']
+    else:
+        md += ['- 未指定 --run-client，未链接或执行客户端，不推断运行结果。']
+    md += ['- 指令区间取目标符号至下一个不同地址的文本符号，可能包含填充。未链接的指令字不包含重定位信息。地址布局变化也会影响比较。',
+           '- 仅在 IR 层断言单函数变化。只比较能在两组定位的同名符号，不排除内联副本。指令、分支及体积变化不能量化可读性或安全性。',
+           '', '## 工具', '', report['apple'], '', 'LLVM ' + report['llvm'] + '；' + TARGET + '，优化构建。']
+    text = '\n'.join(md) + '\n'
+    (out/'REPORT.md').write_text(text)
+    print(text)
+
+
+if __name__ == '__main__':
+    args = options()
+    try:
+        with tempfile.TemporaryDirectory(dir=args.out.parent, prefix='.audit.') as tmp:
+            work = Path(tmp)/'Static'
+            work.mkdir()
+            audit(args, work)
+            require(not os.path.lexists(args.out), 'output already exists')
+            work.rename(args.out)
+    except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+        raise SystemExit('audit: ' + str(error))
