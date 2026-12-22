@@ -1,4 +1,4 @@
-// Aurora 0.35.7: bounded numeric pipelines and local integer arithmetic edits.
+// Aurora 0.35.8: bounded numeric pipelines and local integer arithmetic edits.
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
@@ -996,8 +996,11 @@ std::string stepList(unsigned Mask, ArrayRef<StringLiteral> Steps, bool Negative
 }
 
 struct SourceFlags {
-  // Query metadata only. These bits never enter the executable plan.
+  // Resolve unavailable directives after all declarations and method
+  // annotations have been read. These bits never enter the executable plan.
   unsigned InactiveExclusions = 0, Unsupported = 0, DeclaredVeto = 0;
+  unsigned unresolved() const { return Unsupported & ~InactiveExclusions; }
+  unsigned cancelled() const { return Unsupported & InactiveExclusions; }
   unsigned Enable = 0, Disable = 0;
   ForwardProfile Profile;
   std::optional<unsigned> SplitCount;
@@ -1085,9 +1088,10 @@ bool readAnnotations(Module &M, SourceMap &Flags, AnnotationMode Mode) {
     unsigned Bit = stepBit(Name, SourceSteps);
     if (!Bit) {
       unsigned Missing = stepBit(Name, UnavailableSteps);
-      if (Query && Missing && Fn && !Fn->isDeclaration()) {
+      if (Missing && Fn && !Fn->isDeclaration()) {
         auto &State = Flags[Fn];
         (Negative ? State.InactiveExclusions : State.Unsupported) |= Missing;
+        return true;
       }
       if (Query || (Missing && Negative))
         return true; // An unavailable step is already disabled.
@@ -1152,6 +1156,16 @@ bool readAnnotations(Module &M, SourceMap &Flags, AnnotationMode Mode) {
       Flags[&F].Markers.push_back(II);
     }
   }
+  // Diagnose only the remaining requests in the selected scope. Do not
+  // let a veto on a peer cancel a request on another function.
+  if (!Query)
+    for (auto &F : M) {
+      auto It = Flags.find(&F);
+      if (It != Flags.end() && It->second.unresolved())
+        return fail(Twine("unsupported flag: ") +
+                    stepList(It->second.unresolved(), UnavailableSteps) +
+                    " on " + F.getName());
+    }
   if (Mode == AnnotationMode::Automatic && Flags.empty())
     return fail("no recognized function markers");
   return true;
@@ -1524,8 +1538,10 @@ void explainSource(const SourceFlags &Flags) {
   if (Flags.InactiveExclusions)
     outs() << "\tinactiveExclusions="
            << stepList(Flags.InactiveExclusions, UnavailableSteps, true);
-  if (Flags.Unsupported)
-    outs() << "\tunsupported=" << stepList(Flags.Unsupported, UnavailableSteps);
+  if (Flags.cancelled())
+    outs() << "\tcancelled=" << stepList(Flags.cancelled(), UnavailableSteps);
+  if (Flags.unresolved())
+    outs() << "\tunsupported=" << stepList(Flags.unresolved(), UnavailableSteps);
 }
 
 StringRef queryName(Function &F) {
@@ -1976,7 +1992,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
 };
 } // namespace
 extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
-  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.35.7", [](PassBuilder &P) {
+  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.35.8", [](PassBuilder &P) {
             // Do not change an ordinary compilation just because the plugin
             // was loaded. The driver opts in only for this compiler process.
             if (const auto *A = std::getenv("AURORA_CLANG_ANNOTATIONS");

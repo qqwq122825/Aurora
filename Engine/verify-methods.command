@@ -211,6 +211,33 @@ reject 'negative annotation' "$fixture" --hikari-methods "$all" --only '+[Gauge 
 [[ $count == 23 ]]
 echo 'exclusions: PASS query=unchanged legacy=ok macro=ok rejected=10'
 
+# Reverse flags are local to one definition, including across redeclarations.
+# An unsupported positive must remain an error unless explicitly vetoed.
+for ext in c cpp m mm; do
+    unit="$tmp/reverse.$ext"
+    cp Tests/Reverse.c "$unit"
+    for phase in before-inline explain; do
+        ./clang-module macosx "$tmp/reverse-$ext-$phase" "$unit" "--$phase" >"$unit.$phase"
+        grep '^opted_out[[:space:]]' "$unit.$phase" |
+            grep -q 'sourceSteps=none[[:space:]]excluded=nosub.*cancelled=bcf,fco,indibr,strenc'
+        if grep -q 'unsupported=' "$unit.$phase"; then exit 1; fi
+    done
+    ./clang-module macosx "$tmp/reverse-$ext" "$unit" --single-marked --ir >"$unit.log"
+    [[ $(grep -c '^Aurora .* source=' "$unit.log") == 1 ]]
+    grep -q '^Aurora selected .* selection=single-marked profile=markers source=only$' "$unit.log"
+    reject 'negative annotation' "$unit" --only opted_out -enable-subobf
+    reject 'no active markers' "$unit" --only opted_out --from-markers
+    for step in bcf fco indibr strenc; do
+        # Move the veto to a peer, rather than deleting it from the module.
+        sed -e "s/\"no$step\"/\"neutral\"/" \
+            -e "s/^unsigned selected/__attribute__((annotate(\"no$step\"))) unsigned selected/" \
+            "$unit" > "$tmp/wrong.$ext"
+        reject "unsupported flag: $step" "$tmp/wrong.$ext" --single-marked
+    done
+done
+[[ $count == 47 ]]
+echo 'reverse: PASS languages=4 stages=2 single=4 rejected=24'
+
 # Opt-in ARC must reach both the AST overlay and every source compiler.
 for ext in m mm; do
     src="$tmp/Arc Meter.$ext"

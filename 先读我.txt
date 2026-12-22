@@ -1,4 +1,4 @@
-AURORA   /   Swift + LLVM 21   ·   0.35.7
+AURORA   /   Swift + LLVM 21   ·   0.35.8
 适用于 macOS 的源码预览，独立实现，不是 Hikari 的完整移植版。
 
 01  只处理一个函数（推荐）
@@ -222,6 +222,8 @@ vectorSub 是已替换的向量指令数，计入 sub 总数；为零时不显�
 回归对比的是规范化 IR 函数体和独立客户端输出，不保证每个变换都在最终机器码中保留。
 
 11  直接接入 Hikari 旧式 Objective-C 标记
+
+查询中的 cancelled 表示同一函数的反向注解已抵消该项，不表示支持该步骤。其他函数的否定标记不参与抵消。
 ./Aurora.command --hikari-methods 会在临时目录运行旧式标记回归测试，无需修改项目。
 示例文件 Engine/Tests/LegacyMethods.m 可作为 .m 或 .mm 编译。先为这个文件声明哪些外部函数是标记：
 

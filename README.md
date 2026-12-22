@@ -1,4 +1,4 @@
-# Aurora 0.35.7
+# Aurora 0.35.8
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -542,7 +542,8 @@ markers=sub,nosub,split,nosplit,nofla,nofw,nobcf,nofco,noindibr,nostrenc
 | `sourceSteps` | 源码中受支持的正向标记扣除禁用项后的结果。不是构建成功承诺，仍需检查参数、函数类型和选择方式。 |
 | `excluded` | 显式禁用项，如 `nosplit`；否定优先，与书写顺序无关。 |
 | `inactiveExclusions` | `nobcf`、`nofco`、`noindibr`、`nostrenc`。对应步骤未实现，这些标记不会启用任何变换。 |
-| `unsupported` | 已知但未实现的正向函数注解。选中该定义时构建仍会失败。 |
+| `cancelled` | 未实现的正向标记已被同一函数的反向标记抵消，没有执行步骤。 |
+| `unsupported` | 未抵消的、已知但未实现的正向函数注解。选中该定义时构建仍会失败。 |
 
 仅查询时，`--hikari-methods` 可以同时列出 [Hikari 函数注解表](https://github.com/HikariObfuscator/Hikari/wiki/Functions-Annotations)中的 8 个正向名称和对应的 8 个禁用项。这样同一文件中的未实现项不会挡住其他方法的查询。
 
@@ -562,6 +563,16 @@ markers=sub,bcf,fla,fco,fw,indibr,split,strenc,nosub,nobcf,nofla,nofco,nofw,noin
 如果旧式清单包括仅限查询的正向名称，构建、原生对照（`--plain`）、库和审计都会拒绝整份清单，不会把相应调用当作空语句。查询也不接受未知或重复名称。
 
 请勿把真实业务函数列入清单。未列出的同名调用不是标记。只有禁用项时，`--from-markers` 会拒绝构建，不自动换用默认步骤。
+
+### 同一函数同时有正向和反向标记
+
+0.35.8 按函数合并声明和定义上的标记，再判断哪些请求仍然有效。参考 [Hikari 的反向标记](https://github.com/HikariObfuscator/Hikari/wiki/Functions-Annotations)，这里明确采用同一函数的否定项优先，顺序无关。否定项不会影响另一个函数或重载。
+
+[Reverse.c](Engine/Tests/Reverse.c) 中，`opted_out` 的声明和定义分别提供相反的标记。它没有有效步骤；`selected` 是唯一的有效目标。早期和优化后的查询都应显示 `sourceSteps=none`、`excluded=nosub` 和 `cancelled=bcf,fco,indibr,strenc`。
+
+- `cancelled` 只说明原本不支持的请求已被同一函数的反向项抵消，**不表示实现了这些步骤**。没有对应反向项的请求仍显示为 `unsupported`，读取该函数的构建仍然失败。
+- 这适用于 Clang 函数注解和 Aurora 方法标记。旧式 `--hikari-methods` 预留清单是另一层检查：即使提供反向名称，也不能在构建时把不支持的普通外部调用当成空语句。正向名称仍然仅可用于查询。
+- `--single-marked` 不会把仅有已抵消标记的函数计入目标数，也不会为它另选默认步骤。显式要求与否定标记冲突的步骤仍会失败。
 
 ### 在旧式源文件中核对一个方法
 
