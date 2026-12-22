@@ -69,6 +69,49 @@ def review_report(out, expected=None):
         require(json.loads(proc.stdout) == expected, 'offline review differs')
 
 
+def test_signature_review(out, report):
+    """Keep the actual objects untouched; change only the claimed identity."""
+    view = report['instruction_review']
+    evidence = view['signature']
+    names = ['Functions.txt'] + (['BeforeInline.txt'] if report['module'] else [])
+    paths = [out/'Build'/name for name in names]
+    require(evidence == {'text': report['signature'],
+                         'files_sha256': {p.name: digest(p) for p in paths}},
+            'incorrect signature evidence')
+    review_report(out, view)
+    summary = out/'summary.json'
+    original = summary.read_bytes()
+    wrong = next(row.split('\tsignature=')[-1] for row in paths[0].read_text().splitlines()
+                 if '\tsignature=' in row and not row.endswith('\tsignature=' + report['signature']))
+    for field, value in [('signature', wrong), ('signature', None), ('signature_schema', True)]:
+        summary.write_text(json.dumps({**report, field: value}))
+        review_report(out)
+    summary.write_bytes(original)
+    for path in paths:
+        data = path.read_bytes()
+        row = next(line for line in data.splitlines(keepends=True)
+                   if line.startswith(report['symbol'].encode() + b'\t'))
+        for invalid in (data + row, data.replace(row, b''), data + b'other\tblocks=1\n'):
+            path.write_bytes(invalid)
+            review_report(out)
+        path.unlink()
+        review_report(out)
+        path.write_bytes(data)
+    # Pre-digest reports still enforce identity and keep their output shape.
+    legacy = json.loads(original)
+    del legacy['signature_schema']
+    del legacy['instruction_review']['signature']
+    summary.write_text(json.dumps(legacy))
+    review_report(out, legacy['instruction_review'])
+    legacy['signature'] = wrong
+    summary.write_text(json.dumps(legacy))
+    review_report(out)
+    summary.write_bytes(original)
+    review_report(out, view)
+    print('signature review: PASS inventories=%d rejected=%d legacy=ok' %
+          (len(paths), 4 + 4 * len(paths)))
+
+
 def test_review(out, report):
     review_report(out, report['instruction_review'])
     original = {p: digest(p) for p in out.rglob('*') if p.is_file()}
@@ -313,6 +356,8 @@ def verify_marker_profiles(tmp):
         if client:
             require(report['runtime'] == 'matched' and
                     'mismatch=0' in report['builds']['Only']['stdout'], 'wrong profile output')
+        if '--signature' in options:
+            test_signature_review(folder, report)
         if src == 'BoundaryMarked.c':
             require(report['direct_calls'] == 1, 'lost original call')
         review_report(folder, report['instruction_review'])
@@ -423,6 +468,7 @@ def verify(tmp):
     sym = '$s5Meter5scale_4pluss6UInt32VAE_AEtF'
     require(info['signature'] == sig and info['changed'] == [sym] and info['defined'] == 3,
             'wrong overload for plus label')
+    test_signature_review(dst, info)
     for mode in ('Plain', 'Only'):
         image = dst/mode/'Client'
         meta = subprocess.check_output(['xcrun', 'otool', '-l', image], text=True)

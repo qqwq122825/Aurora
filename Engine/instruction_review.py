@@ -107,6 +107,47 @@ def archive_members(data):
     return members
 
 
+def signature_evidence(root, report):
+    """Verify a saved label against fixed local inventories, never source paths."""
+    label = report.get('signature')
+    build = root/'Build'
+    late, early = build/'Functions.txt', build/'BeforeInline.txt'
+    current = 'signature_schema' in report
+    if label is None:
+        check(not current and not any(p.exists() or p.is_symlink() for p in (late, early)),
+              'missing signature for saved inventory')
+        return None
+    check(build.is_dir() and not build.is_symlink(), 'invalid signature directory')
+    check(isinstance(label, str) and label and label.isprintable(), 'invalid signature')
+    if current:
+        check(report['schema'] == 2 and type(report['signature_schema']) is int and
+              report['signature_schema'] == 1, 'unsupported signature format')
+    files = [late]
+    # Swift reports before 0.35.4 have no early inventory. Clang checks
+    # its early identity during compilation but saves only the final list.
+    if early.exists() or early.is_symlink() or (current and report['module'] is not None):
+        check(report['module'] is not None, 'unexpected early signature inventory')
+        files.append(early)
+    digests = {}
+    for path in files:
+        data = read(path)
+        matches, names = [], []
+        for line in data.decode().splitlines():
+            row = line.split('\t')
+            tags = [item for item in row[1:] if item.startswith('signature=')]
+            check(row[0] and len(row) >= 2 and (not tags or tags == [row[-1]]),
+                  'invalid signature inventory: ' + path.name)
+            names.append(row[0])
+            if tags == ['signature=' + label]:
+                matches.append(row[0])
+        check(matches == [report['symbol']] and names.count(report['symbol']) == 1,
+              'signature does not uniquely identify selected symbol: ' + path.name)
+        digests[path.name] = sha(data)
+    if current:
+        return dict(text=label, files_sha256=digests)
+    return None  # Preserve the exact saved review shape of legacy audits.
+
+
 def verify_inputs(root, report):
     build = root/'Build'
     check(build.is_dir() and not build.is_symlink(), 'invalid IR directory')
@@ -358,6 +399,7 @@ def review(root, report, scope=False, relocations=False):
         folder = root/name
         check(folder.is_dir() and not folder.is_symlink(), 'invalid build directory')
     peers = verify_inputs(root, report) if scope else None
+    evidence = signature_evidence(root, report)
     snapshots = {key: [] for key in layers}
     data = {key: [] for key in layers}
     outputs = []
@@ -383,6 +425,8 @@ def review(root, report, scope=False, relocations=False):
         results[key] = compare(a, b)
     result = dict(symbol=symbol, runtime=runtime, layers=results,
                   verification='file-offset' if current else 'legacy-sequence')
+    if evidence is not None:
+        result['signature'] = evidence
     if scope:
         check(native in peers, 'selected symbol outside audit scope')
         result['scope'] = dict(definitions=report['defined'], tracked=len(peers),

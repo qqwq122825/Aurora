@@ -449,6 +449,8 @@ def audit(args, out):
         report['comparison'][layer] = dict(target_equal=x['sha256'] == y['sha256'],
             instruction_delta=y['instructions'] - x['instructions'],
             branch_delta=y['branches'] - x['branches'], comparable_neighbors=len(siblings))
+    if args.signature:
+        report['signature_schema'] = 1
     report['instruction_review'] = review(out, report)
     (out/'summary.json').write_text(json.dumps(report, indent=2, ensure_ascii=False) + '\n')
     render(out, report)
@@ -458,7 +460,7 @@ def render(out, report):
     plain, only = report['builds'].values()
     comparison = report['comparison']
     heading = '相同' if comparison['archive']['target_equal'] else '不同'
-    md = ['# Aurora 0.35.4 · 单函数静态对照', '',
+    md = ['# Aurora 0.35.5 · 单函数静态对照', '',
           f'**静态库中目标符号的指令字节{heading}。** 统一使用同一份优化后的 IR 和同一后端。',
           f'共 {report["defined"]} 个原始函数定义，只有指定函数的 IR 发生变化，未增删函数。', '',
           '~~~text', *([report['signature']] if report['signature'] else []), report['symbol'], report['stats'].strip(), '~~~', '',
