@@ -1,4 +1,4 @@
-AURORA   /   Swift + LLVM 21   ·   0.32.0
+AURORA   /   Swift + LLVM 21   ·   0.33.0
 适用于 macOS 的源码预览，独立实现，不是 Hikari 的完整移植版。
 
 01  只处理一个函数（推荐）
@@ -21,6 +21,8 @@ intBuiltins=2 表示目标函数保留了两个 LLVM 内建调用，不是改写
 
 多个 C 系列文件合起来只允许一个有效目标：
   ./Aurora.command --library macosx MeterBuild --single-marked Engine/Tests/LibraryPeer.c Engine/Tests/SingleMarked.cpp
+  ./Aurora.command --review MeterBuild --scope
+在 ARM64 上只读核对两份静态库。其他成员和同一成员里的相邻函数字节必须一致；不运行客户端。
 只链接 MeterBuild/Only/libAurora.a。Plain/ 为对照，summary.json 列出成员和 SHA-256。
 零个或多个目标都失败。检查范围限于显式列出的文件，不是整个 Xcode 工作区。
 若多个文件都已有标记，但只想选择一个目标，可用完整符号或签名：

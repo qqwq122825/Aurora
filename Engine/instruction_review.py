@@ -49,8 +49,12 @@ def sha(data):
 
 
 def definitions(path):
+    return parse_definitions(read(path))
+
+
+def parse_definitions(data):
     # LLVM prints both quoted Swift names and \01-prefixed Apple method labels.
-    text = read(path).decode()
+    text = data.decode()
     result = {}
     for m in re.finditer(r'^define [^\n]*?@("[^"]+"|[^ (]+)\([^\n]*\n.*?^\}', text, re.M | re.S):
         name = m[1].strip('"')
@@ -63,9 +67,15 @@ def definitions(path):
 
 
 def archive_object(data, expected):
-    """The audit writer produces thin-architecture BSD ar files with one object."""
+    members = archive_members(data)
+    check(list(members) == [expected], 'unexpected or duplicate archive member')
+    return members[expected]
+
+
+def archive_members(data):
+    """Read the writer's BSD ar format in order. Never extract paths from it."""
     check(data.startswith(b'!<arch>\n'), 'invalid static archive')
-    pos, member = 8, None
+    pos, members = 8, {}
     index = False
     while pos < len(data):
         header = data[pos:pos+60]
@@ -85,16 +95,16 @@ def archive_object(data, expected):
         else:
             name = name.removesuffix(b'/')
         if name in (b'__.SYMDEF', b'__.SYMDEF SORTED', b'__.SYMDEF_64', b'__.SYMDEF_64 SORTED'):
-            check(not index and member is None, 'unexpected archive index')
+            check(not index and not members, 'unexpected archive index')
             index = True
         else:
-            check(name == expected and member is None, 'unexpected or duplicate archive member')
-            member = data[pos:end]
+            check(name and name not in members and pos < end, 'unexpected or duplicate archive member')
+            members[name] = data[pos:end]
         if size % 2:
             check(data[end:end+1] == b'\n', 'bad archive padding')
         pos = end + size % 2
-    check(member, 'missing archive object')
-    return member
+    check(members, 'missing archive object')
+    return members
 
 
 def verify_inputs(root, report):
@@ -309,22 +319,91 @@ def review(root, report, scope=False):
     return result
 
 
+def review_library(root, report, strict):
+    """Validate the archived bytes, not paths, commands or disassembly from the report."""
+    import sys
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        from mach_object import text_ranges
+    finally:
+        sys.path.pop(0)
+
+    current = 'library_schema' in report or 'selected_ir_sha256' in report
+    if current:
+        check(type(report['library_schema']) is int and report['library_schema'] == 1,
+              'unsupported library format')
+    sdk = report['sdk']
+    triples = {'macosx': TARGET, 'iphoneos': 'arm64-apple-ios16.0',
+               'iphonesimulator': 'arm64-apple-ios16.0-simulator'}
+    check(sdk in triples and report['triple'] == triples[sdk], 'unsupported library target')
+    target, chosen, members = report['target'], report['selected'], report['members']
+    check(isinstance(target, str) and target and target.isprintable(), 'invalid library symbol')
+    check(isinstance(members, list) and members, 'empty library')
+    names = [f'unit{i:04}.o' for i in range(len(members))]
+    check([m['member'] for m in members] == names and chosen in names, 'invalid member order')
+    check(all(m['changed'] is (m['member'] == chosen) for m in members), 'wrong changed member')
+    if 'selection' in report:
+        spec = report['selection']
+        check(spec['from_markers'] is True and spec['mode'] in ('only', 'signature')
+              and isinstance(spec['value'], str) and spec['value']
+              and (spec['mode'] != 'only' or spec['value'] == target), 'inconsistent selector')
+    ir, snapshots = [], []
+    for kind in ('Plain', 'Only'):
+        folder = root/kind
+        check(folder.is_dir() and not folder.is_symlink(), 'invalid library directory')
+        raw = read(folder/'libAurora.a')
+        check(sha(raw) == report['archive_sha256'][kind], 'archive digest mismatch')
+        objects = archive_members(raw)
+        check(list(objects) == [n.encode() for n in names], 'wrong archive contents or order')
+        for entry in members:
+            name = entry['member']
+            check(sha(objects[name.encode()]) == entry[kind.lower()+'_sha256'],
+                  'member digest mismatch: '+name)
+            check((entry['plain_sha256'] != entry['only_sha256']) is entry['changed'],
+                  'member comparison mismatch: '+name)
+        data = read(folder/'Selected.ll')
+        if current:
+            check(sha(data) == report['selected_ir_sha256'][kind], 'selected IR digest mismatch')
+        defs = parse_definitions(data)
+        check(target in defs and type(report['selected_unit_definitions']) is int
+              and len(defs) == report['selected_unit_definitions'], 'invalid selected IR definitions')
+        ir.append(defs)
+        snapshots.append(text_ranges(objects[chosen.encode()], sdk, defs))
+    before, after = ir
+    check(before.keys() == after.keys() and [n for n in before if before[n] != after[n]] == [target],
+          'unexpected library IR scope')
+    a, b = snapshots
+    changed = sorted(n for n in a if n != target and a[n] != b[n])
+    check(not strict or not changed, 'neighbor bytes changed: '+', '.join(changed))
+    left, right = a[target], b[target]
+    return dict(symbol=target, sdk=sdk, selected=chosen, runtime='not-run',
+                verification='archive-members', ir='full-digest' if current else 'definitions-only',
+                target_equal=left == right, target_bytes={'Plain': len(left), 'Only': len(right)},
+                scope=dict(definitions=len(a), unchanged_members=len(names)-1,
+                           unchanged_neighbors=len(a)-1-len(changed), other_changes=changed))
+
+
 def main():
     parser = argparse.ArgumentParser(prog='./Aurora.command --review')
     parser.add_argument('directory', type=Path)
     parser.add_argument('--scope', action='store_true',
-                        help='also check archive members, IR and recorded neighbors on schema 1')
+                        help='check legacy audit scope or require unchanged neighbors in a library')
     args = parser.parse_args()
     root = args.directory
     try:
         check(root.is_dir() and not root.is_symlink(), 'expected an audit directory')
         report = json.loads(read(root/'summary.json'))
-        result = review(root, report, args.scope)
-        saved = dict(result)
-        if report['schema'] == 1:
-            saved.pop('scope', None)
-        if result['verification'] == 'file-offset' or 'instruction_review' in report:
-            check(saved == report['instruction_review'], 'saved review differs')
+        check(isinstance(report, dict), 'expected a report object')
+        if 'schema' not in report and 'members' in report:
+            result = review_library(root, report, args.scope)
+        else:
+            result = review(root, report, args.scope)
+            saved = dict(result)
+            if report['schema'] == 1:
+                saved.pop('scope', None)
+            if result['verification'] == 'file-offset' or 'instruction_review' in report:
+                check(saved == report['instruction_review'], 'saved review differs')
     except (KeyError, TypeError, ValueError, OSError, RecursionError) as exc:
         parser.error('invalid or incomplete audit: ' + str(exc))
     print(json.dumps(result, indent=2))

@@ -20,6 +20,78 @@ def run(*cmd, code=0, error=''):
     return p.stdout
 
 
+def review_library(out):
+    data = json.loads((out/'summary.json').read_text())
+    if not data['triple'].startswith('arm64-'):
+        run(CLI, '--review', out, code=2, error='unsupported library target')
+        return
+    result = json.loads(run(CLI, '--review', out, '--scope'))
+    assert result['symbol'] == data['target'] and result['selected'] == data['selected']
+    assert result['ir'] == 'full-digest' and result['runtime'] == 'not-run'
+    assert result['target_equal'] is False and result['sdk'] == data['sdk']
+    assert result['scope'] == dict(definitions=data['selected_unit_definitions'],
+                                   unchanged_members=len(data['members'])-1,
+                                   unchanged_neighbors=data['selected_unit_definitions']-1,
+                                   other_changes=[])
+
+
+def review_checks(tmp):
+    out = tmp/'macosx'
+    summary = out/'summary.json'
+    saved = summary.read_bytes()
+    data = json.loads(saved)
+    if not data['triple'].startswith('arm64-'):
+        return
+
+    def snapshot():
+        return {p: p.read_bytes() for p in out.rglob('*') if p.is_file()}
+
+    original = snapshot()
+    review_library(out)
+    assert original == snapshot()
+    for key, value, reason in [
+        ('library_schema', 2, 'unsupported library format'),
+        ('selected', 'unit0000.o', 'wrong changed member'),
+        ('members', data['members'][::-1], 'invalid member order'),
+        ('selected_unit_definitions', 99, 'invalid selected IR'),
+    ]:
+        summary.write_text(json.dumps({**data, key: value}))
+        run(CLI, '--review', out, code=2, error=reason)
+    legacy = json.loads(saved)
+    del legacy['library_schema'], legacy['selected_ir_sha256']
+    summary.write_text(json.dumps(legacy))
+    assert json.loads(run(CLI, '--review', out))['ir'] == 'definitions-only'
+    summary.write_bytes(saved)
+    for path, why in [('Plain/libAurora.a', 'archive digest'), ('Only/Selected.ll', 'IR digest')]:
+        f = out/path
+        f.write_bytes(original[f] + b'\n')
+        run(CLI, '--review', out, code=2, error=why)
+        f.write_bytes(original[f])
+    # The archive digest alone must not stand in for independently checking
+    # the members, even if an unrelated rebuild replaced a whole archive.
+    archive = out/'Only/libAurora.a'
+    changed = tmp/'Changed.cpp'
+    changed.write_text((TESTS/'SingleMarked.cpp').read_text().replace('x + 19u', 'x + 18u'))
+    other = tmp/'rebuild'
+    run(CLI, '--library', 'macosx', other, '--single-marked',
+        TESTS/'LibraryPeer.c', changed, tmp/'LibraryPeer.c')
+    updated = json.loads((other/'summary.json').read_text())
+    archive.write_bytes((other/'Only/libAurora.a').read_bytes())
+    data['archive_sha256']['Only'] = updated['archive_sha256']['Only']
+    summary.write_text(json.dumps(data))
+    run(CLI, '--review', out, code=2, error='member digest mismatch')
+    data['members'][1]['only_sha256'] = updated['members'][1]['only_sha256']
+    summary.write_text(json.dumps(data))
+    diff = json.loads(run(CLI, '--review', out))
+    assert '_ZN5Meter8weightedEj' in diff['scope']['other_changes']
+    run(CLI, '--review', out, '--scope', code=2, error='neighbor bytes changed')
+    archive.write_bytes(original[archive])
+    summary.write_bytes(saved)
+    review_library(out)
+    assert original == snapshot()
+    print('library review: PASS legacy=ok readOnly=ok rejected=8 neighbor=detected')
+
+
 def test(tmp):
     if not os.environ.get('AURORA_PLUGIN'):
         run(HERE/'aurora', '--build', tmp/'plugin.bundle')
@@ -45,6 +117,7 @@ int main(void) {
     for sdk in ('macosx', 'iphonesimulator', 'iphoneos'):
         out = tmp/sdk
         log = run(CLI, '--library', sdk, out, '--single-marked', *src)
+        review_library(out)
         assert b'target=_ZN5Meter8weightedEjj members=3 changed=1' in log
         data = json.loads((out/'summary.json').read_text())
         assert data['selected_unit_definitions'] == 4 and data['sdk'] == sdk
@@ -119,6 +192,7 @@ def shared_methods(tmp):
     for sdk in ('macosx', 'iphonesimulator', 'iphoneos'):
         out = tmp/('methods-' + sdk)
         run(CLI, '--library', sdk, out, '--single-marked', '--objc-arc', *named, *files)
+        review_library(out)
         report = json.loads((out/'summary.json').read_text())
         assert report['target'] == '+[ActiveMeter value:]' and report['objc_arc']
         assert report['hikari_methods'] == {'sub': 2, 'nosub': 1}
@@ -197,6 +271,7 @@ int main(void) {
         for mode, value, sources in [('signature', sig, [pair, meter]), ('only', raw, [meter, pair])]:
             out = tmp/(sdk + '-' + mode)
             run(CLI, '--library', sdk, out, '--from-markers', '--' + mode, value, *sources)
+            review_library(out)
             data = json.loads((out/'summary.json').read_text())
             assert data['target'] == raw and data['selected_unit_definitions'] == 4
             assert data['selection'] == dict(mode=mode, value=value, from_markers=True)
@@ -223,6 +298,7 @@ int main(void) {
     ]:
         out = tmp/test_client
         run(CLI, '--library', 'macosx', out, '--only', name, '--from-markers', *opts, *sources)
+        review_library(out)
         data = json.loads((out/'summary.json').read_text())
         assert data['target'] == name and [m['changed'] for m in data['members']] == [
             i == 1 for i in range(len(sources))]
@@ -267,5 +343,6 @@ if __name__ == '__main__':
         raise SystemExit('run tests without -O')
     with tempfile.TemporaryDirectory(prefix='Aurora library ') as tmp:
         test(Path(tmp))
+        review_checks(Path(tmp))
         shared_methods(Path(tmp))
         exact_profiles(Path(tmp))

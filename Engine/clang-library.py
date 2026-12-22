@@ -179,7 +179,9 @@ def build(args, tmp, dest):
                   'archive member mismatch: ' + obj.name)
             obj.unlink()
         archives[folder.name] = sha(archive.read_bytes())
-    report = dict(sdk=args.sdk, triple=TARGETS[args.sdk], objc_arc=args.objc_arc,
+    report = dict(library_schema=1,
+                  selected_ir_sha256={'Plain': sha(original.read_bytes()), 'Only': sha(result.read_bytes())},
+                  sdk=args.sdk, triple=TARGETS[args.sdk], objc_arc=args.objc_arc,
                   target=name, selected=members[chosen]['member'], members=members,
                   selected_unit_definitions=len(before), archive_sha256=archives)
     if args.from_markers:

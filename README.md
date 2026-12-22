@@ -1,4 +1,4 @@
-# Aurora 0.32.0
+# Aurora 0.33.0
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -154,6 +154,7 @@ xcodebuild -project Xcode/AuroraSample.xcodeproj -target AuroraMarked -configura
 ```sh
 ./Aurora.command --library macosx MeterBuild --single-marked \
   Engine/Tests/LibraryPeer.c Engine/Tests/SingleMarked.cpp
+./Aurora.command --review MeterBuild --scope
 cat MeterBuild/summary.json
 xcrun ar t MeterBuild/Only/libAurora.a
 python3 Engine/verify-library.py
@@ -162,7 +163,12 @@ python3 Engine/verify-library.py
 示例中 C 文件的 `nosub` 抵消了同一函数上的 `sub`。唯一目标是 C++ 的 `Meter::weighted(unsigned, unsigned)`。再加入 `Engine/Tests/Pair.cpp` 就有两个目标，构建失败。只统计本次显式列出的文件，不扫描整个 Xcode 工程或其他库。
 
 - 产物是 `Plain/libAurora.a` 和 `Only/libAurora.a`，应用只链接其中一份。两份库来自同一次前端编译；先逐文件检查优化前后标记，汇总后再处理唯一目标。没有目标、多个目标、设置无效、外部定义重名（含弱定义）或目标对象字节没变时都不发布。需要使用一个未占用的输出目录。
-- 两份 `Selected.ll` 用于对照选中文件，要求定义集合一致、只有目标函数的 IR 函数体变化。其余文件各编译一次并复用对象，归档后逐项读回比对。成员按输入顺序编号，允许不同目录下的同名文件。`summary.json` 包含路径、成员名、对象与静态库 SHA-256。它不是 `--review` 的输入；同一对象内其他函数的机器码和链接后的布局仍需另做 `--audit`。对象不同也不代表代码明显更难读。
+- 两份 `Selected.ll` 用于对照选中文件，要求定义集合一致、只有目标函数的 IR 函数体变化。其余文件各编译一次并复用对象，归档后逐项读回比对。成员按输入顺序编号，允许不同目录下的同名文件。`summary.json` 包含路径、成员名、对象与静态库 SHA-256。可直接将整个目录交给 `--review`。对象不同不代表代码明显更难读。
+
+**只读复核静态库（0.33.0）**：`./Aurora.command --review MeterBuild` 不需要原始源码，也不执行库或报告里的命令。它从 `Plain/` 和 `Only/` 直接读取两份归档，核对成员顺序、归档和成员 SHA-256、唯一变化的成员以及 `Selected.ll` 的函数范围。新库报告另存两份 IR 的完整摘要（`full-digest`）；旧库只核对定义差异（`definitions-only`）。这些校验基于现有清单，不是来源认证。
+
+- `target_equal` 比较目标符号范围内的字节；`scope.unchanged_members` 是未变化的其他成员数，`scope.unchanged_neighbors` 是目标成员内其余字节相同的函数数。默认列出 `scope.other_changes`；加 `--scope` 时只要有相邻函数字节不同，就以状态 2 退出。
+- 只支持这套工具生成的 ARM64 Mach-O 单架构对象。按 `__TEXT,__text` 中相邻符号的起点切分，末尾可能包含对齐字节。符号缺失、别名重叠、出现无法归属的代码符号时拒绝复核。不会用反汇编文本替代真实字节。这里只比较归档中的代码，不判断重定位、链接后布局或运行结果（`runtime=not-run`）。
 - 使用 LLVM 21、`-O2`、C17/C++17，支持 `macosx`、`iphonesimulator` 和 `iphoneos`。`--objc-arc` 只对 `.m`、`.mm` 生效。默认不转换外部函数调用；旧式标记需要显式声明清单。暂不读取工程设置，不支持 LTO、Swift 或手动指定变换。不会自动执行客户端。
 
 ### 多个文件都有标记，但只想选其中一个
