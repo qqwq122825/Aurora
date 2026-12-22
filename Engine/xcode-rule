@@ -61,6 +61,13 @@ case ${AURORA_FROM_MARKERS:-NO} in
     NO) ;;
     *) fail 'AURORA_FROM_MARKERS must be YES or NO';;
 esac
+# Release configurations often inherit a function name from an xcconfig.
+# A batch selector cannot honor that constraint. Never silently discard it.
+case ${AURORA_MODE:-plain} in
+    annotations|rules)
+        [[ -z ${AURORA_FUNCTION:-} ]] ||
+            fail "AURORA_MODE=$AURORA_MODE cannot limit selection to AURORA_FUNCTION; choose only or signature, or clear AURORA_FUNCTION for batch selection";;
+esac
 unset AURORA_FROM_MARKERS
 # The compiler plugin runs on the build host even when targeting iOS.
 unset SDKROOT MACOSX_DEPLOYMENT_TARGET IPHONEOS_DEPLOYMENT_TARGET AURORA_PLUGIN

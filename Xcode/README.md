@@ -28,6 +28,12 @@ Debug 使用 Apple Clang，不依赖 Homebrew LLVM。Release 需要完整 Xcode 
 | single-marked | 仅在一个定义的源码标记有效时构建。清空 `AURORA_FUNCTION`，关闭 `AURORA_FROM_MARKERS`。不接受全局步骤或参数覆盖。 |
 | annotations | 仅使用源文件中的显式标记。 |
 
+**不要把批量模式与函数名混用（0.35.7）。** `annotations` 和 `rules` 都可能选择多个函数，不能把 `AURORA_FUNCTION` 当作它们的过滤条件。旧版会忽略该设置；新版在调用编译器前报错。即使当前只有一个标记或一条规则，也不例外。请检查目标继承的 xcconfig，而不只是命令行参数。
+
+- 只处理一个指定函数：保留 `AURORA_FUNCTION`，用 `only` 或 `signature`。要读取该函数自己的标记，再设 `AURORA_FROM_MARKERS=YES`。
+- 只允许一个有效标记目标：用 `single-marked`，清空函数名，关闭 `AURORA_FROM_MARKERS`。
+- 确实需要按整个文件的标记或规则构建时，须明确清空函数名（命令行覆盖继承值可写 `AURORA_FUNCTION=`），并关闭 `AURORA_FROM_MARKERS`。此限制不改变 Debug 的 `plain` 行为。
+
 日志应出现 `Aurora rule: Curve.c mode=only` 与 `Aurora marked_curve ... source=only`。
 如果改成 `AURORA_FUNCTION = original_curve`，默认步骤与其 `nosub` 标记冲突，构建应失败。
 这时 Products 中可能保留上一次成功构建的文件，不能把它当作本次的结果。

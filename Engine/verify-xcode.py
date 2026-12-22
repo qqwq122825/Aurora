@@ -288,6 +288,9 @@ def marker_consumer(src, tmp, udid):
             log = command(*base, '-configuration', config, *settings, 'build', reject=bool(error))
             if error:
                 require(error in log, log[-2200:])
+                if 'cannot limit selection' in error:
+                    require('Aurora rule: Products.c mode=' not in log and ' source=annotation' not in log and
+                            ' source=rules' not in log, 'batch work started before rejection')
                 require(not lib.exists() or lib.read_bytes() == before, 'rejected archive changed')
                 return
             if cached:
@@ -327,6 +330,11 @@ def marker_consumer(src, tmp, udid):
         build(cached=True)
         build('AURORA_FROM_MARKERS=invalid', error='AURORA_FROM_MARKERS must be YES or NO')
         build('AURORA_MODE=annotations', error='AURORA_FROM_MARKERS=YES requires only or signature')
+        # The Release config inherits weighted. No batch selector may ignore it.
+        for mode in ('annotations', 'rules'):
+            build('AURORA_MODE=' + mode, 'AURORA_FROM_MARKERS=NO',
+                  error='AURORA_MODE=' + mode + ' cannot limit selection to AURORA_FUNCTION')
+        print('xcode: batch conflicts rejected=2 before-compile=ok')
         build('AURORA_PASSES=sub', error='without step overrides')
         build('AURORA_FUNCTION=stable', error='no active markers')
         changed = build('AURORA_FUNCTION=update',
@@ -351,7 +359,7 @@ def marker_consumer(src, tmp, udid):
             require(all(first[n] == observed[n] for n in ('Pair.o', 'Sensor.o')), 'native member changed')
             print('xcode: control', label, digest)
         require(first['Products.o'] != changed['Products.o'], 'old function selection reused')
-        print('xcode: marked cached=ok changed=ok rejected=4 native=2/2 restored=3/3')
+        print('xcode: marked cached=ok changed=ok rejected=6 native=2/2 restored=3/3')
 
 
 def check(tmp):
@@ -446,10 +454,10 @@ def check(tmp):
         build('only', cached=True)
         build('only', 'AURORA_FUNCTION=original_curve', veto=True)
         other = build('only', 'AURORA_FUNCTION=plain', expect=('plain',))
-        rules = build('rules', 'AURORA_MODE=rules', expect=('marked_curve', 'plain'))
+        rules = build('rules', 'AURORA_MODE=rules', 'AURORA_FUNCTION=', expect=('marked_curve', 'plain'))
         (engine / 'Tests/Curve.rules').write_text('sub plain\n')
-        edited = build('rules', 'AURORA_MODE=rules', expect=('plain',))
-        marked = build('annotations', 'AURORA_MODE=annotations', expect=('marked_curve',))
+        edited = build('rules', 'AURORA_MODE=rules', 'AURORA_FUNCTION=', expect=('plain',))
+        marked = build('annotations', 'AURORA_MODE=annotations', 'AURORA_FUNCTION=', expect=('marked_curve',))
         plain = build('plain', 'AURORA_MODE=plain')
         for variant in (other, rules, edited, marked, plain):
             for obj in ('Pair.o', 'Sensor.o'):
