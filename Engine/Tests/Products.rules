@@ -1,0 +1,4 @@
+sub,sub_ops=mul product
+sub,sub_ops=mul+xor weighted
+sub,sub_ops=mul lanes
+sub,sub_ops=mul update

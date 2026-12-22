@@ -27,7 +27,7 @@ if [[ $# -eq 2 && ( $1 == --list || $1 == --explain ) ]]; then
     exit
 fi
 usage() {
-    echo 'usage: Engine/aurora INPUT.ll NEW.ll [-mllvm FLAG | -enable-STEP] [-split_num=1..10] [-fw_times=1..4] [-fw_prob=0..100] {SYMBOL [SYMBOL ...] | --rules FILE | --annotations | --caller SYMBOL | --only SYMBOL}' >&2; exit 2
+    echo 'usage: Engine/aurora INPUT.ll NEW.ll [-mllvm FLAG | -enable-STEP] [-sub_ops=OP+OP] [-split_num=1..10] [-fw_times=1..4] [-fw_prob=0..100] {SYMBOL [SYMBOL ...] | --rules FILE | --annotations | --caller SYMBOL | --only SYMBOL}' >&2; exit 2
 }
 [[ $# -ge 3 ]] || usage
 src=$1; dst=$2; shift 2
@@ -35,7 +35,7 @@ source "$root/hikari-options.sh"
 while [[ $# -gt 0 ]]; do
     case $1 in
         -mllvm) [[ $# -gt 1 ]] || usage; hikari_option "$2"; shift 2;;
-        -enable-*|-split_num=*|-fw_times=*|-fw_prob=*) hikari_option "$1"; shift;;
+        -enable-*|-sub_ops=*|-split_num=*|-fw_times=*|-fw_prob=*) hikari_option "$1"; shift;;
         *) break;;
     esac
 done

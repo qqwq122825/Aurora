@@ -1,4 +1,4 @@
-# Aurora 0.15.0
+# Aurora 0.16.0
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -12,6 +12,7 @@ Aurora 是独立实现，兼容 [Hikari 的部分函数标记](https://github.co
 ./Aurora.command --version
 ./Aurora.command                     # 编译并运行 Swift 示例
 ./Aurora.command --simd              # Swift SIMD、C 向量与范围检查
+./Aurora.command --sub               # 逐运算选择、乘法、SIMD 与整数边界回归
 ./Aurora.command --split             # 拆分次数、PHI、单函数和兼容参数回归
 ./Aurora.command --fw                # 调用点、函数范围与客户端回归
 ./Aurora.command --clang             # C、C++、Objective-C 回归
@@ -70,6 +71,21 @@ C 示例：
 ```
 
 `--only` 不做模糊匹配，也不会把选择扩展到其他重载、内联副本或特化版本。目标不存在、不受支持或没有有效变换时，构建会失败。变换可能增加体积和运行时间；不要用它存放密钥或代替权限校验。
+
+## 在一个函数里只选择部分整数运算
+
+`sub` 现在也支持普通整数乘法，包括定长向量。下面只处理 [weighted](Engine/Tests/Products.c) 的乘法，跳过同一函数的加法和异或，不改其他原函数：
+
+```sh
+./Engine/clang-module macosx OneProduct Engine/Tests/Products.c --ir \
+  --only weighted -enable-subobf -sub_ops=mul
+./Aurora.command --audit ProductCheck --source Engine/Tests/Products.c \
+  --only weighted --passes sub --sub-ops mul --run-client Engine/Tests/ProductClient.c
+```
+
+`sub_ops` 是 Aurora 的扩展。可选 `add`、`sub`、`mul`、`and`、`or`、`xor`，多个名字用 `+` 连接。未指定时处理这六类中符合条件的原始操作。只设置过滤器不会单独启用 `sub`，也不会关闭其他步骤；若仅需整数替换，请像上例一样明确指定步骤。显式过滤器没有匹配项时整次构建失败。
+
+[规则](Engine/Tests/Products.rules)可按函数分别写 `sub,sub_ops=mul+xor weighted`。源码自动选择可同时标记 `AURORA_FUNCTION(sub)` 和 `AURORA_FUNCTION(sub_ops=mul+xor)`。只在普通定宽整数的回绕语义下处理乘法，不改写带 `nsw`、`nuw` 的运算、浮点乘法或溢出检测内建函数。后端可能将等价运算合并，判断最终差异请查看静态对照。
 
 ## 使用 Hikari 风格的步骤开关
 

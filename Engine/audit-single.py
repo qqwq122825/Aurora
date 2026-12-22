@@ -38,6 +38,7 @@ def options():
     p.add_argument('--only', metavar='SYMBOL', help='exact IR name or printable Objective-C method')
     p.add_argument('--module', help='required module name for Swift')
     p.add_argument('--passes', help='comma-separated subset of sub,split,fla,ssa')
+    p.add_argument('--sub-ops', help='plus-separated subset of add,sub,mul,and,or,xor')
     p.add_argument('--split-num', choices=[str(n) for n in range(1, 11)])
     p.add_argument('--run-client', type=Path, metavar='TRUSTED_SOURCE',
                    help='compile a trusted local test client once, then link and run it twice')
@@ -72,11 +73,17 @@ def options():
             p.error('client must be a source file from the same language family')
         if args.source == args.run_client or args.source in args.run_client.parents:
             p.error('keep the client separate from the source module')
+    if args.sub_ops is not None:
+        ops = args.sub_ops.split('+')
+        if len(ops) != len(set(ops)) or not set(ops) <= {'add', 'sub', 'mul', 'and', 'or', 'xor'}:
+            p.error('invalid operation filter')
     if args.passes is not None:
         steps = args.passes.split(',')
         if (not set(steps) <= {'sub', 'split', 'fla', 'ssa'} or
                 len(steps) != len(set(steps)) or {'fla', 'ssa'} <= set(steps)):
             p.error('invalid single-function steps')
+        if args.sub_ops and 'sub' not in steps:
+            p.error('--sub-ops needs sub')
         if args.split_num and 'split' not in steps:
             p.error('--split-num needs split')
     return args
@@ -154,6 +161,8 @@ def build_ir(args, build, sdk, run):
     env = {}
     if args.passes:
         env['AURORA_PASSES'] = args.passes
+    if args.sub_ops:
+        env['AURORA_SUB_OPS'] = args.sub_ops
     if args.split_num:
         env['AURORA_SPLIT_NUM'] = str(args.split_num)
     if args.swift:
@@ -222,7 +231,7 @@ def audit(args, out):
     build = out/'Build'
     before, after, stats = build_ir(args, build, sdk, run)
     report = dict(schema=1, demo=args.demo, symbol=args.only, defined=len(before), changed=[args.only], stats=stats,
-                  target=TARGET, module=args.module, passes=args.passes, split_num=args.split_num,
+                  target=TARGET, module=args.module, passes=args.passes, sub_ops=args.sub_ops, split_num=args.split_num,
                   ir_sha256={label: sha(defs[args.only].encode()) for label, defs in
                              [('Plain', before), ('Only', after)]},
                   source=str(args.source), input_sha256=sha((build/'Scene.ll').read_bytes()),
@@ -290,7 +299,7 @@ def render(out, report):
     plain, only = report['builds'].values()
     comparison = report['comparison']
     heading = '相同' if comparison['archive']['target_equal'] else '不同'
-    md = ['# Aurora 0.15.0 · 单函数静态对照', '',
+    md = ['# Aurora 0.16.0 · 单函数静态对照', '',
           f'**静态库中目标符号的指令字节{heading}。** 统一使用同一份优化后的 IR 和同一后端。',
           f'共 {report["defined"]} 个原始函数定义，只有指定函数的 IR 发生变化，未增删函数。', '',
           '~~~text', report['symbol'], report['stats'].strip(), '~~~', '',

@@ -1,4 +1,4 @@
-// Aurora 0.15.0: bounded numeric pipelines and local integer arithmetic edits.
+// Aurora 0.16.0: bounded numeric pipelines and local integer arithmetic edits.
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -19,6 +19,7 @@
 #include "llvm/Transforms/Utils/PromoteMemToReg.h"
 #include <algorithm>
 #include <cstdlib>
+#include <iterator>
 #include <optional>
 #include <random>
 #include <string>
@@ -180,27 +181,74 @@ StringRef rejection(Function &F, bool AllowDirectSites = false) {
   return {};
 }
 
-// Use the same predicate for the capability report and the actual work list.
-bool isSubCandidate(const BinaryOperator &Op) {
+// Share one opcode table between selection, reporting and the work list.
+// Zero means no explicit filter; an empty user-supplied list is an error.
+constexpr struct {
+  unsigned Opcode;
+  const char *Name;
+} SubOps[] = {{Instruction::Add, "add"}, {Instruction::Sub, "sub"},
+              {Instruction::Mul, "mul"}, {Instruction::And, "and"},
+              {Instruction::Or, "or"},   {Instruction::Xor, "xor"}};
+
+static unsigned subBit(unsigned Opcode) {
+  for (unsigned I = 0; I < std::size(SubOps); ++I)
+    if (SubOps[I].Opcode == Opcode)
+      return 1u << I;
+  return 0;
+}
+
+bool readSubOps(StringRef Text, unsigned &Filter) {
+  if (Filter || Text.empty())
+    return false;
+  SmallVector<StringRef, 6> Names;
+  Text.split(Names, '+', std::size(SubOps), true);
+  unsigned Mask = 0;
+  for (StringRef Name : Names) {
+    auto *Op =
+        llvm::find_if(SubOps, [Name](auto Item) { return Item.Name == Name; });
+    if (Op == std::end(SubOps) || (Mask & subBit(Op->Opcode)))
+      return false;
+    Mask |= subBit(Op->Opcode);
+  }
+  Filter = Mask;
+  return true;
+}
+
+std::string describeSubOps(unsigned Mask) {
+  std::string Text;
+  for (const auto &Op : SubOps) {
+    if (!(Mask & subBit(Op.Opcode)))
+      continue;
+    if (!Text.empty())
+      Text += '+';
+    Text += Op.Name;
+  }
+  return Text.empty() ? "none" : Text;
+}
+
+unsigned eligibleSubBit(const BinaryOperator &Op) {
   Type *T = Op.getType();
   if (T->isVectorTy()) {
     Type *Lane = T->getScalarType();
     if (!fixedLanes(T) || !Lane->isIntegerTy() || Lane->isIntegerTy(1))
-      return false;
+      return 0;
   } else if (!T->isIntegerTy() || !scalar(T))
-    return false;
-  switch (Op.getOpcode()) {
-  case Instruction::Add:
-  case Instruction::Sub:
-    return !Op.hasNoSignedWrap() && !Op.hasNoUnsignedWrap();
-  case Instruction::And:
-  case Instruction::Xor:
-    return true;
-  case Instruction::Or:
-    return !cast<PossiblyDisjointInst>(&Op)->isDisjoint();
-  default:
-    return false;
-  }
+    return 0;
+  if (isa<OverflowingBinaryOperator>(Op) &&
+      (Op.hasNoSignedWrap() || Op.hasNoUnsignedWrap()))
+    return 0;
+  if (Op.getOpcode() == Instruction::Or &&
+      cast<PossiblyDisjointInst>(&Op)->isDisjoint())
+    return 0;
+  return subBit(Op.getOpcode());
+}
+
+unsigned eligibleSubOps(Function &F) {
+  unsigned Mask = 0;
+  for (Instruction &I : instructions(F))
+    if (auto *Op = dyn_cast<BinaryOperator>(&I))
+      Mask |= eligibleSubBit(*Op);
+  return Mask;
 }
 
 // Local arithmetic edits do not need a control-flow or ABI rewrite. Keep the
@@ -228,7 +276,7 @@ StringRef localRejection(Function &F) {
       return "address-or-EH";
     for (auto &I : BB) {
       if (auto *Op = dyn_cast<BinaryOperator>(&I)) {
-        Candidate |= isSubCandidate(*Op);
+        Candidate |= eligibleSubBit(*Op) != 0;
       } else if (auto *L = dyn_cast<LoadInst>(&I)) {
         if (!L->isSimple())
           return L->isAtomic() ? "atomic" : "volatile";
@@ -310,10 +358,11 @@ Shape protectedShape(Function &F) {
 
 // Use each operand once, including undef. Don't transfer wrap/disjoint flags
 // to expressions for which the corresponding flags would not be valid.
-unsigned substitute(Function &F, unsigned &VectorSub) {
+unsigned substitute(Function &F, unsigned &VectorSub, unsigned Filter) {
   SmallVector<BinaryOperator *> Work;
   for (Instruction &I : instructions(F))
-    if (auto *Op = dyn_cast<BinaryOperator>(&I); Op && isSubCandidate(*Op))
+    if (auto *Op = dyn_cast<BinaryOperator>(&I);
+        Op && (eligibleSubBit(*Op) & (Filter ? Filter : ~0u)))
       Work.push_back(Op);
   unsigned Count = 0;
   for (auto *Op : Work) {
@@ -325,6 +374,11 @@ unsigned substitute(Function &F, unsigned &VectorSub) {
       New = Op->getOpcode() == Instruction::Add
                 ? B.CreateSub(L, B.CreateNeg(R))
                 : B.CreateAdd(L, B.CreateNeg(R));
+      break;
+    case Instruction::Mul:
+      // In each fixed-width lane (-a)*(-b) == a*b modulo 2^width.
+      // No new wrap assumptions, no extra uses and no signed abs(INT_MIN).
+      New = B.CreateMul(B.CreateNeg(L), B.CreateNeg(R));
       break;
     case Instruction::And:
       New = B.CreateNot(B.CreateOr(B.CreateNot(L), B.CreateNot(R)));
@@ -648,6 +702,7 @@ struct Plan {
   bool Forward = false;
   ForwardProfile Profile;
   std::optional<unsigned> SplitCount;
+  unsigned SubFilter = 0;
   ForwardConfig Config;
   SmallVector<CallInst *, 4> Sites;
   bool Sub = false, Split = false, Fla = false, Wrap = false, Local = false;
@@ -668,6 +723,11 @@ bool addPlan(Module &M, SmallVectorImpl<Plan> &Work, StringRef Name,
   SmallVector<StringRef> Steps;
   Options.split(Steps, ',');
   for (auto S : Steps) {
+    if (S.consume_front("sub_ops=")) {
+      if (!readSubOps(S, P.SubFilter))
+        return reject("invalid or duplicate sub_ops");
+      continue;
+    }
     if (S.consume_front("split_num=")) {
       if (!readSplitCount(S, P.SplitCount))
         return reject("split_num must occur once and be 1..10");
@@ -694,6 +754,8 @@ bool addPlan(Module &M, SmallVectorImpl<Plan> &Work, StringRef Name,
       return reject(Twine("unknown or duplicate step: ") + S);
     *Flag = true;
   }
+  if (P.SubFilter && !P.Sub)
+    return reject("sub_ops requires sub on the same function");
   if (!P.Split && P.SplitCount)
     return reject("split_num requires split on the same function");
   if (!P.Forward && !P.Profile.empty())
@@ -714,6 +776,7 @@ struct SourceFlags {
   unsigned Enable = 0, Disable = 0;
   ForwardProfile Profile;
   std::optional<unsigned> SplitCount;
+  unsigned SubFilter = 0;
   SmallVector<IntrinsicInst *, 2> Markers;
 };
 using SourceMap = DenseMap<Function *, SourceFlags>;
@@ -761,6 +824,13 @@ bool readAnnotations(Module &M, SourceMap &Flags, bool Automatic,
     bool Strict = Name.consume_front("aurora:");
     // Only prefixed parameters are ours. Explicit selection ignores positive
     // source settings. It still respects every source veto below.
+    if (Strict && Name.consume_front("sub_ops=")) {
+      if (!Automatic || Query)
+        return true;
+      if (!Fn || Fn->isDeclaration() || !readSubOps(Name, Flags[Fn].SubFilter))
+        return fail("invalid or duplicate sub_ops");
+      return true;
+    }
     if (Strict && Name.consume_front("split_num=")) {
       if (!Automatic || Query)
         return true;
@@ -868,6 +938,11 @@ bool planAnnotations(Module &M, SourceMap &Flags, SmallVectorImpl<Plan> &Work) {
                                ": local fw options require a source fw marker");
       return false;
     }
+    if (It->second.SubFilter && !(It->second.Enable & 1)) {
+      M.getContext().emitError(Twine("Aurora: ") + F.getName() +
+                               ": sub_ops requires a source sub marker");
+      return false;
+    }
     if (It->second.SplitCount && !(It->second.Enable & 2)) {
       M.getContext().emitError(Twine("Aurora: ") + F.getName() +
                                ": split_num requires a source split marker");
@@ -893,6 +968,8 @@ bool planAnnotations(Module &M, SourceMap &Flags, SmallVectorImpl<Plan> &Work) {
       }
     if (!addPlan(M, Work, F.getName(), Options))
       return false;
+    if (Work.back().Sub)
+      Work.back().SubFilter = It->second.SubFilter;
     if (Work.back().Split)
       Work.back().SplitCount = It->second.SplitCount;
     if (Work.back().Forward)
@@ -980,6 +1057,8 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
                  << "\tlocal-rejected=" << LocalWhy;
         else
           continue;
+        if (Explain && (Why.empty() || localRejection(F).empty()))
+          outs() << "\tsubOps=" << describeSubOps((Veto & 1) ? 0 : eligibleSubOps(F));
         if (Veto & 16)
           outs() << "\tveto=nofw";
         outs() << "\n";
@@ -1058,6 +1137,26 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
     for (Plan &P : Work)
       if (!validatePlan(M, P, Flags[P.Fn]))
         return PreservedAnalyses::none();
+    unsigned DefaultOps = 0;
+    if (const char *Text = std::getenv("AURORA_SUB_OPS")) {
+      if (!readSubOps(Text, DefaultOps) ||
+          !llvm::any_of(Work, [](const Plan &P) { return P.Sub; })) {
+        M.getContext().emitError(
+            "sub_ops needs a sub target and distinct integer opcodes");
+        return PreservedAnalyses::none();
+      }
+    }
+    for (Plan &P : Work) {
+      if (!P.Sub)
+        continue;
+      if (!P.SubFilter)
+        P.SubFilter = DefaultOps;
+      if (P.SubFilter && !(P.SubFilter & eligibleSubOps(*P.Fn))) {
+        M.getContext().emitError(Twine("Aurora: ") + P.Fn->getName() +
+                                 ": no eligible operation matches sub_ops");
+        return PreservedAnalyses::none();
+      }
+    }
     if (const char *Text = std::getenv("AURORA_SPLIT_NUM")) {
       std::optional<unsigned> Default;
       if (!readSplitCount(Text, Default) ||
@@ -1119,7 +1218,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
       if (P.Local)
         BeforeShape = protectedShape(*F);
       unsigned VectorSub = 0;
-      unsigned Sub = P.Sub ? substitute(*F, VectorSub) : 0;
+      unsigned Sub = P.Sub ? substitute(*F, VectorSub, P.SubFilter) : 0;
       unsigned Forwarded = 0;
       for (unsigned I = 0; I < P.Sites.size(); ++I) {
         if (auto *C = P.Sites[I]) {
@@ -1169,6 +1268,8 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
       Log << " sub=" << Sub << " split=" << Split << " cases=" << Cases
           << " blocks=" << Before << "->" << After
           << " wrap=" << unsigned(P.Wrap) << " seed=" << Seed;
+      if (P.SubFilter)
+        Log << " subOps=" << describeSubOps(P.SubFilter);
       if (P.SplitCount)
         Log << " splitNum=" << *P.SplitCount;
       if (P.Forward)
@@ -1191,7 +1292,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
 };
 } // namespace
 extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
-  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.15.0", [](PassBuilder &P) {
+  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.16.0", [](PassBuilder &P) {
             // Do not change an ordinary compilation just because the plugin
             // was loaded. The driver opts in only for this compiler process.
             if (const auto *A = std::getenv("AURORA_CLANG_ANNOTATIONS");

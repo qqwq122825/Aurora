@@ -4,7 +4,7 @@ set -euo pipefail
 export TOOLCHAINS=com.apple.dt.toolchain.XcodeDefault
 root=$(cd "$(dirname "$0")" && pwd -P)
 usage() {
-    echo 'usage: Engine/clang-module SDK NEW_DIRECTORY FILE.{c,cc,cpp,cxx,m,mm} [--caller SYMBOL | --only SYMBOL | --rules FILE | --plain] [--hikari-methods STEPS] [-mllvm FLAG | -enable-STEP] [-split_num=1..10] [-fw_times=1..4] [-fw_prob=0..100] [--ir] [--target ARCH MIN_OS]' >&2
+    echo 'usage: Engine/clang-module SDK NEW_DIRECTORY FILE.{c,cc,cpp,cxx,m,mm} [--caller SYMBOL | --only SYMBOL | --rules FILE | --plain] [--hikari-methods STEPS] [-mllvm FLAG | -enable-STEP] [-sub_ops=OP+OP] [-split_num=1..10] [-fw_times=1..4] [-fw_prob=0..100] [--ir] [--target ARCH MIN_OS]' >&2
     exit 2
 }
 [[ $# -ge 3 ]] || usage
@@ -15,7 +15,7 @@ source "$root/hikari-options.sh"
 while [[ $# -gt 0 ]]; do
     case $1 in
         -mllvm) [[ $# -gt 1 ]] || usage; hikari_option "$2"; shift 2;;
-        -enable-*|-split_num=*|-fw_times=*|-fw_prob=*) hikari_option "$1"; shift;;
+        -enable-*|-sub_ops=*|-split_num=*|-fw_times=*|-fw_prob=*) hikari_option "$1"; shift;;
         --hikari-methods)
             [[ -z $legacy && -n ${2:-} ]] || usage
             legacy=$2; shift 2;;
@@ -70,7 +70,7 @@ prepare_methods() {
     flags+=(-ivfsoverlay "$work/methods.json")
 }
 if [[ $selection == plain ]]; then
-    [[ $ir == no && -z ${AURORA_SPLIT_NUM+x} && -z ${AURORA_FW_PROB+x} && -z ${AURORA_FW_TIMES+x} ]] || usage
+    [[ $ir == no && -z ${AURORA_SUB_OPS+x} && -z ${AURORA_SPLIT_NUM+x} && -z ${AURORA_FW_PROB+x} && -z ${AURORA_FW_TIMES+x} ]] || usage
     if [[ ${CONFIGURATION:-} == Debug ]]; then flags+=(-O0 -g); fi
     prepare_methods "$(xcrun --sdk "$sdk" --find "$tool")"
     xcrun --sdk "$sdk" "$tool" "${flags[@]}" "$dialect" -I "$root" -c "$src" -o "$work/Module.o"

@@ -1,4 +1,4 @@
-AURORA   /   Swift + LLVM 21   ·   0.15.0
+AURORA   /   Swift + LLVM 21   ·   0.16.0
 适用于 macOS 的源码预览，独立实现，不是 Hikari 的完整移植版。
 
 01  只处理一个函数（推荐）
@@ -26,6 +26,7 @@ Swift 优化可能内联或特化；本例只给目标函数标记 @inline(never
 SSA 不代表机器码不使用栈。函数体积、执行时间都可能增加，不建议全模块开启。
 
 02  Clang 21：C、C++、Objective-C
+  ./Aurora.command --sub
   ./Aurora.command --split
   ./Aurora.command --fw
   ./Aurora.command --clang
@@ -115,7 +116,7 @@ V0.5 的直接符号参数继续可用。
 
 06  控制范围
 传统符号列表模式（不带 --only）AURORA_PASSES 默认 sub,split,fla,wrap，按固定顺序执行所选项：
-  sub    等价替换标量或定长向量整数加、减、与、或、异或，保留有溢出约束的原指令。
+  sub    等价替换标量或定长向量整数加、减、乘、与、或、异或，保留有溢出约束的原指令。
   split  默认在可拆分基本块的中点拆一次；次数设置见第 14 节。
   fla    降低 switch、处理跨块 SSA 值，以状态分派连接分支，支持循环和 PHI。
   ssa    在 fla 基础上重建 SSA；与 fla 不能同时选。
@@ -156,8 +157,8 @@ import AuroraScene。不应同时链接示例源码与同名二进制模块。�
 
 08  Xcode 工具链
 直接打开 Package.swift 运行 AuroraCheck 是原生对照，不会启用 Pass。
-「生成工具链.command」只在本目录生成 AuroraSwift15.xctoolchain，复用本机 Xcode。
-可直接执行 ./AuroraSwift15.xctoolchain/usr/bin/aurora-swift-check。
+「生成工具链.command」只在本目录生成 AuroraSwift16.xctoolchain，复用本机 Xcode。
+可直接执行 ./AuroraSwift16.xctoolchain/usr/bin/aurora-swift-check。
 不会安装或切换默认工具链；选中菜单也不会自动处理任意 App。
 
 09  Xcode 原生静态库工程
@@ -263,3 +264,17 @@ Swift 必须额外给 --module 模块名；--only 使用完整 IR 符号，实�
 命令会在本机执行，未提供沙箱；只使用可信输入。已有目录不覆盖。REPORT.md 是摘要，summary.json 记录
 IR、提取成员和目标指令的 SHA-256，commands.txt 包含命令和工具输出摘要。检查原始输出用 Plain/Only 下的 stdout.bin。
 符号区间可能包含填充，地址变化不一定是逻辑变化。不能仅用指令数判断可读性，也不能将未执行的静态检查当成功能验证。
+
+16. 逐函数选择运算（sub_ops）
+  ./Aurora.command --sub
+  ./Engine/clang-module macosx OneProduct Engine/Tests/Products.c --ir --only weighted -enable-subobf -sub_ops=mul
+  ./Aurora.command --audit ProductsAudit --source Engine/Tests/Products.c --only weighted --passes sub --sub-ops mul --run-client Engine/Tests/ProductClient.c
+  ./Engine/aurora --explain OneProduct/Module.ll
+
+-sub_ops=mul+xor 或 AURORA_SUB_OPS=mul+xor 是整数替换步骤的运算过滤器，不能独立启动步骤。
+允许 add、sub、mul、and、or、xor，以 + 连接，不允许重复。省略时所有合格原始操作都可被替换。
+--explain 中 subOps 表示输入 IR 上可用的类别；构建日志的 subOps 是本次请求的过滤器，sub 是实际替换数。
+规则 sub,sub_ops=mul+xor weighted 只对 weighted 生效，覆盖驱动默认值。源码自动模式可叠加
+AURORA_FUNCTION(sub) AURORA_FUNCTION(sub_ops=mul+xor)。显式选择忽略正向源码设置，但仍遵守 nosub。
+候选在改写前一次收集，不会再次处理本轮生成的指令。过滤器没有命中、没有搭配 sub、标记冲突或格式非法时，不发布结果。
+普通乘法按整数位宽或每个 SIMD 元素的位宽处理。带 nsw/nuw、or disjoint、浮点乘法、检查溢出或饱和运算不作为替换对象。

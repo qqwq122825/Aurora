@@ -8,6 +8,9 @@ hikari_option() {
         -enable-splitobf) step=split;;
         -enable-cffobf) step=fla;;
         -enable-funcwra) step=fw;;
+        -sub_ops=*)
+            [[ -z ${AURORA_SUB_OPS+x} && -n ${1#*=} ]] || usage
+            export AURORA_SUB_OPS=${1#*=}; return;;
         -split_num=*)
             [[ -z ${AURORA_SPLIT_NUM+x} && ${1#*=} =~ ^([1-9]|10)$ ]] || usage
             export AURORA_SPLIT_NUM=${1#*=}; return;;
