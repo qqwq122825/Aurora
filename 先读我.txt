@@ -1,4 +1,4 @@
-AURORA   /   Swift + LLVM 21   ·   0.31.0
+AURORA   /   Swift + LLVM 21   ·   0.32.0
 适用于 macOS 的源码预览，独立实现，不是 Hikari 的完整移植版。
 
 01  只处理一个函数（推荐）
@@ -9,6 +9,9 @@ AURORA   /   Swift + LLVM 21   ·   0.31.0
 Plain/ 和 Only/ 分别保存静态库、链接后的独立客户端和目标函数汇编。
 检查同一优化输入的已定义函数集合，仅允许指定函数的 IR 函数体发生变化。
 表中比较的是机器指令，不是反编译器可读性评分，也不是加密强度。自选函数对照见第 15 节。
+
+在 macOS 上用 ./Aurora.command --cmake 编译并核对本机插件、单函数选择和静态库客户端。
+需要 CMake 3.22+、Ninja 和 Python 3.9+，详见 README.md「用 CMake 复现单函数测试」。
 
 包含整数向量求和和位计数的 C 示例：
   ./Engine/clang-module macosx TileOne Engine/Tests/Tile.c --single-marked --ir

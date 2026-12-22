@@ -1,4 +1,4 @@
-# Aurora 0.31.0
+# Aurora 0.32.0
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -13,6 +13,7 @@ Aurora 是独立实现，兼容 [Hikari 的部分函数标记](https://github.co
 ./Aurora.command                     # 编译并运行 Swift 示例
 ./Aurora.command --boundary         # 小型内联函数、声明标记及调用点验证
 ./Aurora.command --signatures       # Swift 和 C++ 重载、签名冲突及源码否定标记
+./Aurora.command --cmake             # macOS 下的插件构建和单函数静态库测试
 ./Aurora.command --reductions        # 整数归约与位计数回归
 ./Aurora.command --simd              # Swift SIMD、C 向量与范围检查
 ./Aurora.command --sub               # 逐运算选择、乘法、SIMD 与整数边界回归
@@ -26,6 +27,23 @@ Aurora 是独立实现，兼容 [Hikari 的部分函数标记](https://github.co
 ```
 
 最后一条命令需要 Apple Silicon Mac 和一个尚不存在的输出目录。打开 `SingleFunctionAudit/REPORT.md` 查看静态库、链接后程序和运行结果的对照。直接用 SwiftPM 打开 Package.swift 只会运行原生对照。
+
+## 用 CMake 复现单函数测试
+
+在 macOS 上运行 `./Aurora.command --cmake`。除上述环境外，需要 CMake/CTest 3.22+、Ninja、Python 3.9+，以及同一套 LLVM 21 的共享库、开发文件、opt、clang 和 llvm-ar。命令在临时目录构建，结束后清理，不安装插件，不改工程的全局编译参数。需要保留构建目录或单独重跑时：
+
+```sh
+cmake -S Engine -B .build/regression -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DLLVM_DIR="${LLVM_ROOT:-/opt/homebrew/opt/llvm@21}/lib/cmake/llvm"
+cmake --build .build/regression
+ctest --test-dir .build/regression -V
+```
+
+- `Aurora.Opt`：将同一份 `Integer.ll` 规范化后逐个比较四个定义，要求只有 `series` 发生变化。日志中的 `sub=2` 是运算次数，不是函数个数。两份 IR 分别编译成静态库，用同一 C 客户端检查全部四个函数，各跑 65,536 组输入和 6 组边界值。
+- `Aurora.C` 和 `Aurora.CXX`：分别检查 C 内联函数和 C++ 重载选择。客户端各核对 65,536 组计算结果与相邻函数的返回值。
+- `Aurora.Reject`：没有标记、同时标记多个定义时都应报错，不能留下输出目录。
+
+这是本机插件和数值正确性测试，不是面向下游工程的安装包，也不衡量反编译难度。
 
 ## 复核已有的单函数报告
 
