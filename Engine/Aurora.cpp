@@ -1,4 +1,4 @@
-// Aurora 0.18.0: bounded numeric pipelines and local integer arithmetic edits.
+// Aurora 0.19.0: bounded numeric pipelines and local integer arithmetic edits.
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -259,7 +259,7 @@ unsigned eligibleSubOps(Function &F) {
 
 // Local arithmetic edits do not need a control-flow or ABI rewrite. Keep the
 // broader numeric pipeline unavailable for functions with side effects.
-StringRef localRejection(Function &F) {
+StringRef localRejection(Function &F, bool RequireSub = true) {
   if (F.isDeclaration() || F.isVarArg() || F.hasFnAttribute(Attribute::Naked) ||
       F.hasOptNone() || F.hasFnAttribute(Attribute::StrictFP) ||
       F.hasPersonalityFn() || F.size() > 128 ||
@@ -332,7 +332,7 @@ StringRef localRejection(Function &F) {
   }
   if (!Mixed)
     return "not-a-mixed-function";
-  if (!Candidate)
+  if (RequireSub && !Candidate)
     return "no-eligible-integer-op";
   return {};
 }
@@ -420,10 +420,77 @@ bool readSplitCount(StringRef Text, std::optional<unsigned> &Count) {
   return true;
 }
 
-std::optional<unsigned> splitBlocks(Function &F, unsigned Limit) {
+// Never move an entry alloca into a successor: doing so could turn a
+// static stack slot into a dynamic allocation. Keep all PHIs together.
+BasicBlock::iterator partitionStart(BasicBlock &BB) {
+  auto Start = BB.getFirstNonPHIIt();
+  for (Instruction &I : BB)
+    if (isa<AllocaInst>(I))
+      Start = std::next(I.getIterator());
+  return Start;
+}
+
+// Local splitting is an independent capability, not a relaxation of the
+// arithmetic rules. Require ordinary numeric memory and a real cut point.
+StringRef localSplitRejection(Function &F) {
+  if (StringRef Reason = localRejection(F, false); !Reason.empty())
+    return Reason;
+  bool Memory = false, HasCut = false;
+  for (auto &BB : F) {
+    HasCut |= std::distance(partitionStart(BB), BB.getTerminator()->getIterator()) >= 2;
+    for (Instruction &I : BB) {
+      Type *T = nullptr;
+      if (auto *L = dyn_cast<LoadInst>(&I))
+        T = L->getType();
+      if (auto *S = dyn_cast<StoreInst>(&I))
+        T = S->getValueOperand()->getType();
+      if (T && numeric(T))
+        Memory = true;
+    }
+  }
+  if (!Memory)
+    return "no-numeric-memory";
+  return HasCut ? StringRef() : StringRef("no-split-point");
+}
+
+// Compare all instruction and operand identities after contracting ONLY
+// the fresh single-predecessor fallthroughs. A PHI edge is identified by
+// its original predecessor terminator, which moves with the suffix.
+Shape partitionShape(Function &F, ArrayRef<BasicBlock *> Parts = {}) {
+  Shape S;
+  BasicBlock *Continuation = nullptr;
+  for (auto &BB : F) {
+    if (&BB != Continuation)
+      S.push_back(&BB);
+    Continuation = nullptr;
+    for (auto &I : BB) {
+      if (!Parts.empty() && I.isTerminator() && BB.getNextNode() == Parts.front()) {
+        auto *Br = dyn_cast<BranchInst>(&I);
+        if (!Br || !Br->isUnconditional() || Br->getSuccessor(0) != Parts.front() ||
+            Parts.front()->getSinglePredecessor() != &BB)
+          return {};
+        Continuation = Parts.front();
+        Parts = Parts.drop_front();
+        continue;
+      }
+      S.push_back(&I);
+      for (Value *V : I.operands())
+        S.push_back(V);
+      if (auto *Phi = dyn_cast<PHINode>(&I))
+        for (auto *Pred : Phi->blocks())
+          S.push_back(Pred->getTerminator());
+    }
+  }
+  if (!Parts.empty() || Continuation)
+    return {};
+  return S;
+}
+
+std::optional<unsigned> splitBlocks(Function &F, unsigned Limit,
+                                    SmallVectorImpl<BasicBlock *> *Added = nullptr) {
   SmallVector<Instruction *> Cuts;
   for (BasicBlock &BB : F) {
-    auto First = BB.getFirstNonPHIIt();
+    auto First = partitionStart(BB);
     unsigned N = std::distance(First, BB.getTerminator()->getIterator());
     if (N < 2)
       continue;
@@ -435,8 +502,11 @@ std::optional<unsigned> splitBlocks(Function &F, unsigned Limit) {
       Cuts.push_back(&*std::next(First, K * N / Parts));
   }
   // LLVM updates successor PHIs when each original suffix moves.
-  for (auto *I : Cuts)
-    I->getParent()->splitBasicBlock(I->getIterator(), "aurora.part");
+  for (auto *I : Cuts) {
+    auto *Part = I->getParent()->splitBasicBlock(I->getIterator(), "aurora.part");
+    if (Added)
+      Added->push_back(Part);
+  }
   return Cuts.size();
 }
 
@@ -845,10 +915,13 @@ bool validatePlan(Module &M, Plan &P, const SourceFlags &Flags) {
   }
   StringRef Why = rejection(*Fn);
   if (!Why.empty()) {
-    if (StringRef LocalWhy = localRejection(*Fn); !LocalWhy.empty())
+    if (StringRef LocalWhy = localRejection(*Fn, P.Sub); !LocalWhy.empty())
       return reject(Twine(Why) + "; local: " + LocalWhy);
-    if (!P.Sub || P.Split || P.Fla || P.Wrap)
-      return reject(Twine("only sub is supported here: ") + Why);
+    if ((!P.Sub && !P.Split) || P.Fla || P.Wrap)
+      return reject(Twine("unsupported local steps: ") + Why);
+    if (P.Split)
+      if (StringRef Error = localSplitRejection(*Fn); !Error.empty())
+        return reject(Twine("local split: ") + Error);
     P.Local = true;
   }
   if (P.Wrap && !canWrap(*Fn))
@@ -1188,6 +1261,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
         }
         SmallVector<CallInst *, 4> Sites;
         StringRef Why = rejection(F);
+        bool CanSplit = !Why.empty() && localSplitRejection(F).empty();
         auto It = Vetoes.find(&F);
         unsigned Veto = It == Vetoes.end() ? 0 : It->second.Disable;
         if (Why.empty())
@@ -1200,16 +1274,19 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
                  << "\twrap=no\tpasses="
                  << (FW ? (Sub ? "sub,fw" : "fw") : (Sub ? "sub" : "none"))
                  << "\tfwSites=" << (FW ? Sites.size() : 0);
-        } else if (StringRef LocalWhy = localRejection(F); LocalWhy.empty())
+        } else if (StringRef LocalWhy = localRejection(F); LocalWhy.empty() || CanSplit) {
+          bool Sub = !(Veto & 1) && LocalWhy.empty();
+          bool Split = !(Veto & 2) && CanSplit;
           outs() << F.getName() << "\tblocks=" << F.size()
-                 << "\twrap=no\tpasses=" << (Veto & 1 ? "none" : "sub")
+                 << "\twrap=no\tpasses="
+                 << (Split ? (Sub ? "sub,split" : "split") : (Sub ? "sub" : "none"))
                  << "\tscope=local\tlimit=" << Why;
-        else if (Explain)
+        } else if (Explain)
           outs() << F.getName() << "\trejected=" << Why
                  << "\tlocal-rejected=" << LocalWhy;
         else
           continue;
-        if (Explain && (Why.empty() || localRejection(F).empty()))
+        if (Explain && (Why.empty() || CanSplit || localRejection(F).empty()))
           outs() << "\tsubOps=" << describeSubOps((Veto & 1) ? 0 : eligibleSubOps(F));
         if (Veto & 16)
           outs() << "\tveto=nofw";
@@ -1279,7 +1356,11 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
     if (Only) {
       consume(Only);
       const char *Explicit = std::getenv("AURORA_PASSES");
+      // Preserve successful --only builds. Use split alone for numeric
+      // buffers lacking any legal integer replacement (e.g. signed add).
       const char *Default = rejection(*Only).empty() ? "sub,split,ssa" : "sub";
+      if (!Explicit && !eligibleSubOps(*Only) && localSplitRejection(*Only).empty())
+        Default = "split";
       if (!addPlan(M, Work, Only->getName(), Explicit ? Explicit : Default))
         return PreservedAnalyses::none();
       if (Work.front().Wrap || Work.front().Forward) {
@@ -1387,15 +1468,30 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
           ++Forwarded;
         }
       }
+      // Validate the arithmetic phase before introducing any new edges.
+      if (P.Local && (BeforeShape != protectedShape(*F) || (P.Sub && !Sub))) {
+        M.getContext().emitError("local structure check failed: " + F->getName());
+        return PreservedAnalyses::none();
+      }
       unsigned Split = 0;
       if (P.Split) {
-        auto Added = splitBlocks(*F, P.SplitCount.value_or(1));
+        Shape Original;
+        SmallVector<BasicBlock *> Parts;
+        if (P.Local)
+          Original = partitionShape(*F);
+        auto Added = splitBlocks(*F, P.SplitCount.value_or(1),
+                                 P.Local ? &Parts : nullptr);
         if (!Added) {
           M.getContext().emitError(Twine("Aurora: ") + F->getName() +
                                    ": split would exceed 256 new blocks");
           return PreservedAnalyses::none();
         }
         Split = *Added;
+        if (P.Local && (!Split || Parts.size() != Split ||
+                        Original != partitionShape(*F, Parts))) {
+          M.getContext().emitError("local partition check failed: " + F->getName());
+          return PreservedAnalyses::none();
+        }
       }
       unsigned Cases = P.Fla ? flatten(*F, AM, Seed) : 0;
       unsigned Promoted = P.SSA ? restoreSSA(*F) : 0;
@@ -1410,11 +1506,6 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
       auto After = F->size();
       if (P.Wrap)
         wrap(*F);
-      if (P.Local && (BeforeShape != protectedShape(*F) || !Sub)) {
-        M.getContext().emitError("local structure check failed: " +
-                                 F->getName());
-        return PreservedAnalyses::none();
-      }
       if (!(Sub || Split || Cases || P.Wrap || Forwarded) ||
           verifyFunction(*F, &errs())) {
         M.getContext().emitError("unchanged or invalid function: " +
@@ -1435,6 +1526,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
             << " fwTimes=" << P.Config.Times << " fwProb=" << P.Config.Probability;
       Log << (VectorSub ? " vectorSub=" + std::to_string(VectorSub) : "")
           << (P.Local ? " scope=local shape=ok" : "")
+          << (P.Local && P.Split ? " partition=ok" : "")
           << (P.SSA ? " ssa=1 promoted=" + std::to_string(Promoted) : "")
           << (Only        ? " source=only"
               : Caller    ? " source=caller"
@@ -1450,7 +1542,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
 };
 } // namespace
 extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
-  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.18.0", [](PassBuilder &P) {
+  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.19.0", [](PassBuilder &P) {
             // Do not change an ordinary compilation just because the plugin
             // was loaded. The driver opts in only for this compiler process.
             if (const auto *A = std::getenv("AURORA_CLANG_ANNOTATIONS");

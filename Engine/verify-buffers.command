@@ -51,20 +51,24 @@ done
 grep -q 'ordered.*local-rejected=atomic' "$tmp/report"
 grep -q 'special.*local-rejected=volatile' "$tmp/report"
 grep -q 'dynamic.*local-rejected=indirect-or-asm' "$tmp/report"
-grep -q 'checked.*local-rejected=no-eligible-integer-op' "$tmp/report"
+grep -q 'checked.*passes=split.*scope=local.*subOps=none' "$tmp/report"
 grep -q 'bump.*scope=local' "$tmp/report"
 AURORA_PASSES=sub ./aurora Tests/Memory.ll "$tmp/local.ll" bump
-# The implicit default must refuse structural passes rather than silently reducing them.
+# An explicit mixed pipeline must stay bounded to local steps. Keep the
+# full legacy symbol-list default strict rather than dropping steps.
+AURORA_PASSES=sub,split ./aurora Tests/Memory.ll "$tmp/combined.ll" bump | grep 'partition=ok'
+./aurora Tests/Memory.ll "$tmp/checked.ll" --only checked | grep 'sub=0 split=1'
+grep -q 'add nsw i32' "$tmp/checked.ll"
 reject() {
     if "$@"; then echo 'unexpected success' >&2; exit 1; fi
     [[ ! -e "$tmp/reject.ll" ]]
 }
 for f in ordered special dynamic checked; do
-    grep -q "$f.*rejected=" "$tmp/report"
+    if [[ $f != checked ]]; then grep -q "$f.*rejected=" "$tmp/report"; fi
     reject env AURORA_PASSES=sub ./aurora Tests/Memory.ll "$tmp/reject.ll" bump "$f"
 done
 reject ./aurora Tests/Memory.ll "$tmp/reject.ll" bump
-for steps in sub,split sub,fla sub,wrap; do
+for steps in sub,split,ssa sub,fla sub,wrap; do
     reject env AURORA_PASSES="$steps" ./aurora Tests/Memory.ll "$tmp/reject.ll" bump
 done
 echo 'buffers: rejected=8 noPartialOutput=ok'

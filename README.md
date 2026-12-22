@@ -1,4 +1,4 @@
-# Aurora 0.18.0
+# Aurora 0.19.0
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -15,6 +15,7 @@ Aurora 是独立实现，兼容 [Hikari 的部分函数标记](https://github.co
 ./Aurora.command --signatures       # Swift 和 C++ 重载、签名冲突及源码否定标记
 ./Aurora.command --simd              # Swift SIMD、C 向量与范围检查
 ./Aurora.command --sub               # 逐运算选择、乘法、SIMD 与整数边界回归
+./Aurora.command --local-split       # 数组、读写别名、循环和写时复制
 ./Aurora.command --split             # 拆分次数、PHI、单函数和兼容参数回归
 ./Aurora.command --fw                # 调用点、函数范围与客户端回归
 ./Aurora.command --clang             # C、C++、Objective-C 回归
@@ -161,6 +162,24 @@ Aurora 的驱动识别 [Hikari 用法文档](https://github.com/HikariObfuscator
 `split_num` 表示原基本块最多切几次，不是递归次数。可选 1 到 10，默认 1。循环示例的 `series` 有三个原始基本块，第二条命令使它变成五个，两个 PHI 的循环入边指向新的尾块。短块按可用指令数减少切点。仅改分块可能被后端合并，不能从 IR 块数推断机器码一定不同。
 
 不同函数可在[规则文件](Engine/Tests/Partition.rules)中分别写 `split,split_num=3 level`、`split,split_num=1 scaled`；也可使用[源码标记](Engine/Tests/Partition.c)。局部参数不隐式启用 split，显式选择仍遵守 `nosplit`。
+
+## 只拆分一个含读写的函数
+
+处理缓冲区时，不一定有可以安全替换的整数运算。例如 [shifted](Engine/Tests/LocalBuffers.c) 读取有符号整数后加 3，编译器给加法附加了不可溢出的约束。现在可以单独用 **split** 处理它，不改算术。先用 **--explain** 查看每个定义的 passes：
+
+~~~sh
+./Engine/clang-module macosx Candidates Engine/Tests/LocalBuffers.c --explain
+./Engine/clang-module macosx Shifted Engine/Tests/LocalBuffers.c --only shifted --ir
+./Aurora.command --audit LocalCheck --source Engine/Tests/LocalBuffers.c \
+  --only mixPair --passes sub,split --split-num 3 --run-client Engine/Tests/LocalBufferClient.c
+
+./Engine/swift-module macosx FrameBuffer Checked Engine/Tests/BufferOps.swift \
+  -enable-splitobf -split_num=2 --signature 'FrameBuffer.update(_: inout Swift.UInt16, by: Swift.UInt16) -> Swift.UInt16'
+~~~
+
+对有普通数值访存的局部函数，**--only** 和 **--signature** 保留原有 sub 默认值；如果没有合法替换运算且有可拆分位置，默认只用 split。显式指定步骤时不自动改选，也不忽略 nosplit 或 nosub。[Swift 规则](Engine/Tests/FrameSplit.rules)演示逐函数设置。局部模式不支持平坦化或包装，原子、volatile、间接调用和异常处理仍会被拒绝。
+
+**partition=ok** 表示校验时将新增的单一前驱直连块合并后，原有指令、操作数和 PHI 入边与拆分前一致。拆分不会移动栈分配或将条件分支重复执行。只拆分 IR 时，后端可能生成完全相同的机器码。
 
 ## 只包装一个调用者的调用点
 

@@ -11,12 +11,12 @@
 	<key>CFBundleName</key>
 	<string>Aurora Swift Preview</string>
 	<key>CFBundleVersion</key>
-	<string>0.18.0</string>
+	<string>0.19.0</string>
 	<key>CompatibilityVersion</key>
 	<integer>2</integer>
 	<key>DisplayName</key>
-	<string>Aurora Swift Preview 0.18.0 (LLVM 21)</string>
+	<string>Aurora Swift Preview 0.19.0 (LLVM 21)</string>
 	<key>Version</key>
-	<string>0.18.0</string>
+	<string>0.19.0</string>
 </dict>
 </plist>

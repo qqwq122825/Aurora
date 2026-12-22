@@ -1,4 +1,4 @@
-AURORA   /   Swift + LLVM 21   ·   0.18.0
+AURORA   /   Swift + LLVM 21   ·   0.19.0
 适用于 macOS 的源码预览，独立实现，不是 Hikari 的完整移植版。
 
 01  只处理一个函数（推荐）
@@ -22,7 +22,7 @@ Swift 优化可能内联或特化；本例只给目标函数标记 @inline(never
 
 纯数值函数默认采用 sub,split,ssa。ssa 模式重建控制流后用支配树和内存提升恢复
 静态单赋值形式，并拒绝遗留的临时分配指令。它与 fla 互斥。--only 不允许 wrap 或 fw。
-只支持局部处理的函数默认仅选 sub。环境变量 AURORA_PASSES 可显式选择允许的步骤。
+局部模式的 --only 默认采用 sub；如果没有合格的整数运算而有合格的访存拆分位置，默认改用 split。环境变量 AURORA_PASSES 可显式选择允许的步骤。
 SSA 不代表机器码不使用栈。函数体积、执行时间都可能增加，不建议全模块开启。
 
 02  Clang 21：C、C++、Objective-C
@@ -131,10 +131,10 @@ AURORA_SEED 是 UInt32，默认 1，只控制分派编号排列，不是密钥�
   ./Engine/swift-module macosx FrameBuffer ReportBuffers Engine/Tests/BufferOps.swift --explain
   ./Engine/swift-module macosx FrameBuffer BuiltBuffers Engine/Tests/BufferOps.swift --rules Engine/Tests/FrameBuffer.rules
 
-scope=local 表示只允许 sub，必须在规则中明确指定，或使用 AURORA_PASSES=sub。
+scope=local 表示局部模式，可用步骤见 --explain 的 passes 列；数值访存可单独用 split 或与 sub 组合。
 limit 显示不能使用整函数变换的原因。local-rejected 表示局部模式也拒绝的原因。
 同一份规则中可同时包含局部模式与完整数值变换。不会静默缩减不支持的规则。
-局部模式不重排访存、直接调用或分支，检查操作顺序、读写对象、调用目标及控制流。
+局部模式不重排访存、直接调用或原有分支；拆分只增加单一前驱的无条件直连边。
 不会把内存访问和函数调用本身改写成其他形式。shape=ok 表示结构检查通过，不等于语义证明。
 不支持原子或 volatile 访存、间接调用、异常展开、严格浮点环境和异步运行时。
 这里的限制针对变换对象；同一模块中未选中的函数可包含这些操作。
@@ -306,3 +306,16 @@ clang-module 支持 --only、--signature 或一个有效的自动目标；不可
 --audit 必须显式指定 --only 或 --signature。两组共用已经保留边界的优化后 IR，不是与任意未加选项的编译比较。
 链接后 incoming.bl 记录外部指向入口的直接调用位置，incoming.b 记录直接跳转位置，可能包括尾调用。不对未重定位的归档计算。
 不修改源文件。已有插件需重建。Xcode 自定义规则仅对需要此行为的 Release 配置开启 AURORA_KEEP_BOUNDARY=YES。
+
+19. 局部数值访存拆分
+  ./Aurora.command --local-split
+  ./Engine/clang-module macosx Candidates Engine/Tests/LocalBuffers.c --explain
+  ./Engine/clang-module macosx Shifted Engine/Tests/LocalBuffers.c --only shifted -enable-splitobf --ir
+  ./Engine/swift-module macosx FrameBuffer Local Engine/Tests/BufferOps.swift --rules Engine/Tests/FrameSplit.rules
+  ./Aurora.command --audit PairCheck --source Engine/Tests/LocalBuffers.c --only mixPair --passes sub,split --split-num 3 --run-client Engine/Tests/LocalBufferClient.c
+
+局部 split 要求至少一次普通数值读写，且存在合法切点。只含直接调用、没有数值读写时，局部拆分不可用。
+每块保留开头的 PHI 和最后一条 alloca 之前的指令，不移动 alloca。每个新分段至少有一条非终结指令。
+局部 sub,split 先验证算术替换不改变访存和控制流，再核对分段前后指令和操作数身份、调用顺序及 PHI 来源。
+原有条件分支和 switch 的后继不变。日志 shape=ok 与 partition=ok 是结构核对，不代替运行测试。
+禁止给含读写的函数指定 fla、ssa、wrap。单独指定 sub 不会被替换成 split。没有效果则不发布部分结果。

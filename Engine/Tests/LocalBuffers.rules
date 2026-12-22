@@ -1,0 +1,3 @@
+sub,split,split_num=3 mixPair
+split,split_num=2 shifted
+split,split_num=2 average

@@ -1,0 +1,5 @@
+# Three direct reads or writes and one copy-on-write path.
+split,split_num=2 $s11FrameBuffer6sample_2at6offsets6UInt16VSgSayAFG_SiAFtF
+sub,split,split_num=2 $s11FrameBuffer6update_2bys6UInt16VAEz_AEtF
+sub,split,split_num=3 $s11FrameBuffer6adjust_2at4maskSbSays6UInt16VGz_SiAFtF
+split,split_num=2 $s11FrameBuffer6lookup_2ats6UInt16VSayAEG_SitF
