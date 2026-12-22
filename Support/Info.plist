@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Aliases</key>
+	<array>
+		<string>aurora-swift-08</string>
+	</array>
+	<key>CFBundleIdentifier</key>
+	<string>local.auroraios.toolchain.SwiftPreview08</string>
+	<key>CFBundleName</key>
+	<string>Aurora Swift Preview</string>
+	<key>CFBundleVersion</key>
+	<string>0.8.0</string>
+	<key>CompatibilityVersion</key>
+	<integer>2</integer>
+	<key>DisplayName</key>
+	<string>Aurora Swift Preview 0.8 (LLVM 21)</string>
+	<key>Version</key>
+	<string>0.8.0</string>
+</dict>
+</plist>

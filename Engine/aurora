@@ -1,0 +1,55 @@
+#!/bin/bash
+set -euo pipefail
+export TOOLCHAINS=com.apple.dt.toolchain.XcodeDefault
+root=$(cd "$(dirname "$0")" && pwd -P)
+llvm=${LLVM_ROOT:-/opt/homebrew/opt/llvm@21}
+cfg="$llvm/bin/llvm-config"
+if [[ ! -x "$cfg" || "$("$cfg" --version)" != 21.* ]]; then
+    echo '需要 LLVM 21，请设置 LLVM_ROOT 指向安装目录。' >&2; exit 2
+fi
+build() {
+    # llvm-config provides a space-separated compiler/linker flag list.
+    xcrun clang++ $("$cfg" --cxxflags) -std=c++17 -O2 -bundle "$root/Aurora.cpp" \
+        $("$cfg" --ldflags --libs core passes scalaropts --system-libs) -o "$1"
+}
+if [[ $# -eq 2 && $1 == --build ]]; then
+    [[ ! -e $2 && ! -L $2 ]] || exit 3
+    build "$2"
+    exit
+fi
+unset AURORA_ONLY AURORA_QUERY AURORA_SYMBOLS AURORA_RULES_FILE AURORA_ANNOTATIONS AURORA_CLANG_ANNOTATIONS
+if [[ $# -eq 2 && ( $1 == --list || $1 == --explain ) ]]; then
+    work=$(mktemp -d "${TMPDIR:-/tmp}/aurora.XXXXXXXX")
+    trap 'rm -rf "$work"' EXIT
+    plugin=${AURORA_PLUGIN:-}
+    if [[ -z $plugin ]]; then plugin="$work/Aurora.bundle"; build "$plugin"; fi
+    AURORA_QUERY="${1#--}" "$llvm/bin/opt" -load-pass-plugin="$plugin" -passes='verify,aurora' -disable-output "$2"
+    exit
+fi
+if [[ $# -lt 3 ]]; then
+    echo 'usage: Engine/aurora INPUT.ll NEW.ll {SYMBOL [SYMBOL ...] | --rules FILE | --annotations | --only SYMBOL}' >&2; exit 2
+fi
+src=$1; dst=$2; shift 2
+if [[ $1 == --only ]]; then
+    [[ $# == 2 && -n ${2:-} && $2 != *$'\n'* ]] || { echo '--only needs exactly one symbol' >&2; exit 2; }
+    export AURORA_ONLY="$2"
+elif [[ $1 == --annotations ]]; then
+    [[ $# == 1 ]] || { echo '--annotations requires exclusive selection' >&2; exit 2; }
+    export AURORA_ANNOTATIONS=1
+elif [[ $1 == --rules ]]; then
+    [[ $# == 2 && -f $2 && -r $2 ]] || { echo 'usage: --rules FILE' >&2; exit 2; }
+    export AURORA_RULES_FILE=$2
+else
+    for symbol in "$@"; do
+        [[ -n $symbol && $symbol != *$'\n'* ]] || { echo '无效符号名' >&2; exit 2; }
+    done
+    printf -v names '%s\n' "$@"
+    export AURORA_SYMBOLS="${names%$'\n'}"
+fi
+[[ -f $src && $dst == *.ll && ! -e $dst && ! -L $dst ]] || { echo '需要有效输入和未占用的 .ll 输出路径' >&2; exit 3; }
+work=$(mktemp -d "$(dirname "$dst")/.aurora.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+plugin=${AURORA_PLUGIN:-}
+if [[ -z $plugin ]]; then plugin="$work/Aurora.bundle"; build "$plugin"; fi
+"$llvm/bin/opt" -load-pass-plugin="$plugin" -passes='verify,aurora,verify' -verify-each -S "$src" -o "$work/module.ll"
+ln "$work/module.ll" "$dst"

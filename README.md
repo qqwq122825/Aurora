@@ -1,0 +1,37 @@
+# Aurora 0.8.0
+
+基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
+
+Aurora 是独立实现，兼容 [Hikari 的部分函数标记](https://github.com/HikariObfuscator/Hikari/wiki/Functions-Annotations)（`sub`、`split`、`fla`、`fw` 及对应否定标记），不是 Hikari 的完整移植。
+
+## 在 Mac 上运行
+
+准备完整 Xcode（含 iOS SDK）、LLVM 21、C++17 编译器和 Python 3。默认 LLVM 目录为 `/opt/homebrew/opt/llvm@21`，其他路径请设置 `LLVM_ROOT`。
+
+```sh
+./Aurora.command --version
+./Aurora.command                     # 编译并运行 Swift 示例
+./Aurora.command --clang             # C、C++、Objective-C 回归
+./Aurora.command --audit SingleFunctionAudit
+```
+
+最后一条命令需要 Apple Silicon Mac 和一个尚不存在的输出目录。打开 `SingleFunctionAudit/REPORT.md` 查看静态库、链接后程序和运行结果的对照。直接用 SwiftPM 打开 Package.swift 只会运行原生对照。
+
+## 只选一个函数
+
+Swift 先用 `--explain` 列出支持的符号，再用 `--only` 指定完整 IR 名称。用单引号避免 shell 展开 `$`。
+
+```sh
+./Engine/swift-module macosx AuroraScene Scan Sources/AuroraScene --explain
+./Engine/swift-module macosx AuroraScene Built Sources/AuroraScene --only '$s11AuroraScene12PreviewCurveV5levelys5UInt8Vs6UInt16VF'
+```
+
+C 示例：
+
+```sh
+./Engine/clang-module macosx CurveObject Engine/Tests/Curve.c --only marked_curve --ir
+```
+
+`--only` 不做模糊匹配，也不会把选择扩展到其他重载、内联副本或特化版本。目标不存在、不受支持或没有有效变换时，构建会失败。变换可能增加体积和运行时间；不要用它存放密钥或代替权限校验。
+
+支持范围、逐函数规则、Objective-C 标记和 XCFramework 导出见[先读我](先读我.txt)。

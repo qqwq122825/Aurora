@@ -1,0 +1,68 @@
+#!/bin/bash
+# One explicitly opted-in C-family translation unit; never change an installed compiler.
+set -euo pipefail
+export TOOLCHAINS=com.apple.dt.toolchain.XcodeDefault
+root=$(cd "$(dirname "$0")" && pwd -P)
+usage() {
+    echo 'usage: Engine/clang-module SDK NEW_DIRECTORY FILE.{c,cc,cpp,cxx,m,mm} [--only SYMBOL] [--ir]' >&2
+    exit 2
+}
+[[ $# -ge 3 ]] || usage
+sdk=$1; out=$2; src=$3; shift 3
+ir=no; selection=annotation
+unset AURORA_ONLY
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --ir) [[ $ir == no ]] || usage; ir=yes; shift;;
+        --only)
+            [[ $selection == annotation && -n ${2:-} && $2 != *$'\n'* ]] || usage
+            export AURORA_ONLY=$2; selection=only; shift 2;;
+        *) usage;;
+    esac
+done
+[[ -n $out && -f $src ]] || usage
+[[ $out == /* ]] || out="$PWD/$out"
+[[ $src == /* ]] || src="$PWD/$src"
+[[ ! -e $out && ! -L $out ]] || { echo "输出已存在：$out" >&2; exit 3; }
+arch=$(uname -m)
+case "$sdk" in
+    macosx) target="$arch-apple-macosx13.0";;
+    iphonesimulator) target="$arch-apple-ios16.0-simulator";;
+    iphoneos) target=arm64-apple-ios16.0;;
+    *) usage;;
+esac
+llvm=${LLVM_ROOT:-/opt/homebrew/opt/llvm@21}
+[[ -x "$llvm/bin/llvm-config" && "$("$llvm/bin/llvm-config" --version)" == 21.* ]] || {
+    echo 'LLVM_ROOT 必须指向 LLVM 21。' >&2; exit 2; }
+case "$src" in
+    *.c|*.m) compiler="$llvm/bin/clang"; dialect=-std=c17;;
+    *.cc|*.cpp|*.cxx|*.mm) compiler="$llvm/bin/clang++"; dialect=-std=c++17;;
+    *) usage;;
+esac
+sys=$(xcrun --sdk "$sdk" --show-sdk-path)
+work=$(mktemp -d "$(dirname "$out")/.aurora-clang.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+plugin=${AURORA_PLUGIN:-}
+if [[ -z $plugin ]]; then
+    plugin="$work/Aurora.bundle"
+    "$root/aurora" --build "$plugin"
+fi
+unset AURORA_QUERY AURORA_CLANG_ANNOTATIONS AURORA_ANNOTATIONS
+emit=(-c -o "$work/Module.o")
+if [[ $ir == yes ]]; then emit=(-S -emit-llvm -o "$work/Module.ll"); fi
+flags=(-target "$target" -isysroot "$sys" -O2)
+if ! AURORA_CLANG_ANNOTATIONS=1 "$compiler" "${flags[@]}" "$dialect" -I "$root" \
+    -fpass-plugin="$plugin" "${emit[@]}" "$src" 2>"$work/Aurora.log"; then
+    cat "$work/Aurora.log" >&2
+    exit 1
+fi
+cat "$work/Aurora.log"
+grep -q "^Aurora .* source=${selection}$" "$work/Aurora.log" || {
+    echo '未观察到编译期变换，未发布目标文件。' >&2; exit 1; }
+if [[ $ir == yes ]]; then
+    "$llvm/bin/opt" -passes=verify -disable-output "$work/Module.ll"
+    "$llvm/bin/clang" "${flags[@]}" -Xclang -disable-llvm-passes -x ir -c "$work/Module.ll" -o "$work/Module.o"
+fi
+test -s "$work/Module.o"
+mkdir "$out"
+mv "$work"/Module.* "$work/Aurora.log" "$out/"

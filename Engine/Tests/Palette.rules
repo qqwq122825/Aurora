@@ -1,0 +1,9 @@
+# pass list followed by one exact symbol
+split,fla,wrap $s7Palette9intensity_4gainS2d_SdtF
+split,wrap $s7Palette6warmthyS2f_SftF
+split,fla $s7Palette9sumPixelsys5Int32VSgAD_ADtF
+split,fla,wrap $s7Palette8fitWidthys5Int32VAD_ADtF
+sub $s7Palette8channelsys6UInt16V_ADtADF
+split,fla,wrap $s7Palette8brightenys5Int32VAD_ADtF
+split,fla,wrap $s7Palette9endpoints_6marginSd_SdtSd_SdtF
+split,fla,wrap $s7Palette9safeCountys5Int64VSgAD_ADtF

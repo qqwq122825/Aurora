@@ -1,0 +1,64 @@
+#!/bin/bash
+# Static Swift XCFramework for a local SwiftPM dependency. No signing or installation.
+set -euo pipefail
+export TOOLCHAINS=com.apple.dt.toolchain.XcodeDefault
+root=$(cd "$(dirname "$0")" && pwd -P)
+if [[ $# -lt 4 ]]; then
+    echo 'usage: Engine/xcframework MODULE NEW_DIRECTORY FILE_OR_SOURCE_DIR {SYMBOL ... | --only SYMBOL | --rules FILE}' >&2
+    exit 2
+fi
+name=$1; out=$2; src=$3; shift 3
+[[ $name =~ ^[a-zA-Z_][a-zA-Z_0-9]*$ && -n $out ]] || exit 2
+[[ $out == /* ]] || out="$PWD/$out"
+[[ ! -e $out && ! -L $out ]] || { echo "输出已存在：$out" >&2; exit 3; }
+work=$(mktemp -d "$(dirname "$out")/.aurora-kit.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+export AURORA_PLUGIN="$work/Aurora.bundle"
+"$root/aurora" --build "$AURORA_PLUGIN"
+arch=$(uname -m)
+frameworks=()
+for sdk in macosx iphonesimulator iphoneos; do
+    case "$sdk" in
+        macosx) triple="$arch-apple-macos"; platform=MacOSX; min=13.0;;
+        iphonesimulator) triple="$arch-apple-ios-simulator"; platform=iPhoneSimulator; min=16.0;;
+        iphoneos) triple=arm64-apple-ios; platform=iPhoneOS; min=16.0;;
+    esac
+    build="$work/$sdk"
+    "$root/swift-module" "$sdk" "$name" "$build" "$src" "$@"
+    fw="$build/$name.framework"
+    module="$fw/Modules/$name.swiftmodule"
+    mkdir -p "$module"
+    xcrun libtool -static -o "$fw/$name" "$build/Scene.o"
+    cp "$build/interface/$name.swiftinterface" "$module/$triple.swiftinterface"
+    cat > "$fw/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>$name</string>
+<key>CFBundleIdentifier</key><string>local.aurora.${name//_/-}</string>
+<key>CFBundleName</key><string>$name</string>
+<key>CFBundlePackageType</key><string>FMWK</string>
+<key>CFBundleShortVersionString</key><string>0.8.0</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleSupportedPlatforms</key><array><string>$platform</string></array>
+<key>MinimumOSVersion</key><string>$min</string>
+</dict></plist>
+EOF
+    plutil -lint "$fw/Info.plist" >/dev/null
+    frameworks+=(-framework "$fw")
+done
+pkg="$work/Kit"
+mkdir "$pkg"
+xcrun xcodebuild -create-xcframework "${frameworks[@]}" -output "$pkg/$name.xcframework"
+cat > "$pkg/Package.swift" <<EOF
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "${name}Kit",
+    platforms: [.macOS(.v13), .iOS(.v16)],
+    products: [.library(name: "$name", targets: ["$name"])],
+    targets: [.binaryTarget(name: "$name", path: "$name.xcframework")]
+)
+EOF
+mkdir "$out"
+mv "$pkg"/* "$out/"
+echo "SwiftPM: $out/Package.swift"

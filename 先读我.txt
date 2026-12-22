@@ -1,0 +1,144 @@
+AURORA   /   Swift + LLVM 21   ·   0.8.0
+适用于 macOS 的源码预览，独立实现，不是 Hikari 的完整移植版。
+
+01  只处理一个函数（推荐）
+示例默认只处理 PreviewCurve.level(_:)。无需修改系统编译器或者全局开启。
+双击「单函数对照.command」生成 SingleFunctionAudit，打开 REPORT.md。
+也可执行 ./Aurora.command --audit 新目录。需要 Apple Silicon Mac、Python 3 和下述编译环境。
+Plain/ 和 Only/ 分别保存静态库、链接后的独立客户端和目标函数汇编。
+检查同一优化输入的已定义函数集合，仅允许指定函数的 IR 函数体发生变化。
+表中比较的是机器指令，不是反编译器可读性评分，也不是加密强度。
+
+自己的 Swift 模块：先列出候选符号，选取单个完整 IR 名称，保留单引号：
+  ./Engine/swift-module macosx AuroraScene Scan Sources/AuroraScene --explain
+  ./Engine/swift-module macosx AuroraScene Built Sources/AuroraScene --only '$s11AuroraScene12PreviewCurveV5levelys5UInt8Vs6UInt16VF'
+  ./Engine/xcframework AuroraScene AuroraSceneKit Sources/AuroraScene --only '$s11AuroraScene12PreviewCurveV5levelys5UInt8Vs6UInt16VF'
+
+--only 只接受一个精确符号，不支持模糊匹配。不匹配、同时传两个函数、没有有效变换，
+都会失败且不发布结果。该模式不创建包装函数，不把规则扩展到同名重载或编译器生成的副本。
+选定函数已有 no 标记时，冲突会导致构建失败。其他函数的正标记不会扩大选择。
+Swift 优化可能内联或特化；本例只给目标函数标记 @inline(never) 以保留可独立测试的边界。
+不要假定对一个符号的修改会覆盖代码中所有等价表达式。
+
+纯数值函数默认采用 sub,split,ssa。ssa 模式重建控制流后用支配树和内存提升恢复
+静态单赋值形式，并拒绝遗留的临时分配指令。它与 fla 互斥。--only 不允许 wrap。
+只支持局部处理的函数默认仅选 sub。环境变量 AURORA_PASSES 可显式选择允许的步骤。
+SSA 不代表机器码不使用栈。函数体积、执行时间都可能增加，不建议全模块开启。
+
+02  Clang 21：C、C++、Objective-C
+  ./Aurora.command --clang
+  ./Engine/clang-module macosx CurveObject Engine/Tests/Curve.c --only marked_curve --ir
+  ./Engine/clang-module macosx SensorObject Engine/Tests/Sensor.m
+  ./Engine/aurora 原始.ll 单函数.ll --only marked_curve
+
+clang-module 需要同一个 LLVM 21 安装中的 Clang、opt、库和头文件。仅在本次编译进程中启用插件。
+默认直接输出 Module.o 和 Aurora.log。加 --ir 会先保存 Module.ll，再用它编译目标文件。
+本驱动一次处理一个源文件，采用 -O2，不覆盖原文件，暂不支持 LTO 或自动读取 Xcode 项目设置。
+未给 --only 时启用显式函数标记。C/C++ 支持 Clang annotate 的 sub、split、fla、fw，
+以及相应 no 前缀；fw 映射到 wrap。多个标记取并集，否定优先，无正向目标时停止。
+也可包含 AuroraMarkers.h 并写 AURORA_FUNCTION(sub)。其它工具的注解不自动选中函数。
+Objective-C 方法使用 AURORA_METHOD(sub) 语句。示例 Sensor.m 还演示了显式兼容宏；
+它替代旧版 marker 声明，不会把普通同名函数调用自动删除。兼容宏与旧声明不要同时使用。
+已有带标记的 IR 可用 Engine/aurora 输入.ll 输出.ll --annotations。
+参考：https://github.com/HikariObfuscator/Hikari/wiki/Functions-Annotations
+这是部分标记兼容，不是完整 Hikari 实现。
+
+03  直接试用
+需要完整版 Xcode（含 iOS SDK）、LLVM 21 和可用的 C++17 编译器。
+默认 LLVM_ROOT=/opt/homebrew/opt/llvm@21。其他路径请在终端设置 LLVM_ROOT。
+在本目录运行 ./Aurora.command，或双击同名文件。不需要安装或更换工具链。
+默认 -O 构建：Apple Swift → LLVM IR → Aurora → LLVM 校验 → Apple Clang → Swift 客户端。
+-Onone 构建保留原生 Swift；--plain 全程跳过变换，不需要 LLVM 21。
+默认只运行样例函数 PreviewCurve.level(_:) 的变换，不会扫描或改写其他工程。
+检查 macOS、iOS 模拟器和真机构建，真机不安装。模拟器需先启动，否则只做编译链接。
+观察 sub、split、cases、wrap 计数以及 inputs=65536 mismatch=0。
+独立回归：./Engine/test.command（末尾 6 个故意构造的错误是拒绝测试）。
+
+数值回归：./Aurora.command --numeric
+将同一 Swift 客户端分别和原生、变换后的 Palette 链接。检查浮点、元组、Optional、
+溢出和边界条件。异常加法只检查 IR 存在 trap，不主动触发程序崩溃。
+测试末尾会有 8 条预期内的错误，成功时最后一行含 rulesRejected=8。
+
+数组与副作用回归：./Aurora.command --buffers
+对比原生版与变换版的数组读取、inout 更新、写时复制和直接调用顺序。
+自动检查 28 个长度/下标组合；对直接下标越界仅核对陷阱分支，不主动触发崩溃。
+脚本末尾有 8 个故意拒绝的输入，成功时显示 rejected=8 noPartialOutput=ok。
+
+04  自己的 Swift 模块（终端，一个 .swift 文件，或一个模块的源码目录）
+先列出候选的精确 IR 符号，再用单引号传入一个或多个符号。两个目录都必须是新路径：
+
+  ./Engine/swift-module macosx AuroraScene Scan Sources/AuroraScene
+  ./Engine/swift-module macosx AuroraScene Built Sources/AuroraScene --only '$s11AuroraScene12PreviewCurveV5levelys5UInt8Vs6UInt16VF'
+
+目录模式递归选择非隐藏 .swift 文件，以整个模块为单位编译；请传单一 target 的源码目录，
+不要传整个仓库。不会自动解析其他 target、桥接头、宏、第三方包或项目里的条件编译设置。
+精确符号来自当前 SDK 的候选列表，跨平台构建要求同一符号在三个 SDK 上均存在且受支持。
+
+可选 SDK：macosx、iphonesimulator、iphoneos。输出 Scene.ll（原始）、Result.ll（变换后）、
+Scene.o、Swift 模块和 interface/。只有列出符号时不生成 Result.ll 和 Scene.o。
+编译器升级后若名称变化，请重新列出。已有 LLVM 21 IR 也可直接处理：
+
+  ./Engine/aurora --list Engine/Tests/Integer.ll
+  AURORA_SEED=42 AURORA_PASSES=sub,split,fla ./Engine/aurora Engine/Tests/Integer.ll New.ll curve series
+
+05  针对不同函数使用不同规则
+  ./Engine/swift-module macosx Palette Report Engine/Tests/Metrics.swift --explain
+  ./Engine/swift-module macosx Palette Compiled Engine/Tests/Metrics.swift --rules Engine/Tests/Palette.rules
+  ./Engine/aurora --explain Engine/Tests/Integer.ll
+
+--explain 列出已定义函数、是否允许 wrap、或拒绝原因。这里只判断类型和指令能否处理，
+不保证每个 pass 都适用。例如仅含浮点运算的函数不能只选 sub。
+--rules FILE 可以替代三个命令（aurora、swift-module、xcframework）的符号列表。
+每行格式为“逗号分隔的步骤 空白 精确IR符号”，# 开头的行是注释，不执行 shell 展开。
+例如，保存以下两行到 example.rules：
+    split,wrap curve
+    sub,split,fla series
+用 ./Engine/aurora Engine/Tests/Integer.ll Result.ll --rules example.rules 测试。
+规则文件与 AURORA_PASSES 互斥。禁止空列表、重复符号、重复步骤和未知步骤。
+把 --rules 放在符号列表的位置，不能同时提供其他符号。V0.5 的直接符号参数继续可用。
+
+06  控制范围
+传统符号列表模式（不带 --only）AURORA_PASSES 默认 sub,split,fla,wrap，按固定顺序执行所选项：
+  sub    等价替换标量整数加、减、与、或、异或，保留有溢出约束的原指令。
+  split  在可拆分基本块的中点拆一次。
+  fla    降低 switch、处理跨块 SSA 值，以状态分派连接分支，支持循环和 PHI。
+  ssa    在 fla 基础上重建 SSA；与 fla 不能同时选。
+  wrap   原函数保留入口与调用约定，调用独立的内部实现。只选 wrap=yes 的函数。
+AURORA_SEED 是 UInt32，默认 1，只控制分派编号排列，不是密钥。
+整函数变换限定小型数值函数（上限 128 块、1024 指令、64 个原始 switch case）。
+支持不超过 128 位的整数、Float、Double、最多 4 个数值字段的扁平返回值，
+以及被编译成这些形态的 Optional 与元组。浮点操作不做整数代数替换。
+保留部分 LLVM 数值内建操作（如带溢出标识的加减乘、min/max、abs、sqrt）和 trap 路径。
+局部模式允许普通读写、数组下标与直接函数调用所在的函数使用 sub：
+  ./Engine/swift-module macosx FrameBuffer ReportBuffers Engine/Tests/BufferOps.swift --explain
+  ./Engine/swift-module macosx FrameBuffer BuiltBuffers Engine/Tests/BufferOps.swift --rules Engine/Tests/FrameBuffer.rules
+
+scope=local 表示只允许 sub，必须在规则中明确指定，或使用 AURORA_PASSES=sub。
+limit 显示不能使用整函数变换的原因。local-rejected 表示局部模式也拒绝的原因。
+同一份规则中可同时包含局部模式与完整数值变换。不会静默缩减不支持的规则。
+局部模式不重排访存、直接调用或分支，检查操作顺序、读写对象、调用目标及控制流。
+不会把内存访问和函数调用本身改写成其他形式。shape=ok 表示结构检查通过，不等于语义证明。
+不支持原子或 volatile 访存、间接调用、异常展开、严格浮点环境和异步运行时。
+这里的限制针对变换对象；同一模块中未选中的函数可包含这些操作。
+任何指定符号不存在、重复、不支持或整组变换对某个目标无效果时，拒绝生成结果 IR。
+硬件、工具链和编译选项会影响输出。统计的是 IR，不保证每条变换保留到机器码。
+平坦化可能增加栈占用、包体和耗时；请先评估性能，不要用它保护密钥或替代权限校验。
+
+07  导出给 Xcode 或 SwiftPM
+双击「导出组件.command」，或在终端执行 ./Aurora.command --export AuroraSceneKit。
+新目录包含 Package.swift 和静态 AuroraScene.xcframework；已存在的目录不会被覆盖。
+它是示例业务库，不是编译器插件。需要变换自己的模块时，使用：
+  ./Engine/xcframework 模块名 新输出目录 源码目录 --only '精确的IR符号'
+给多个函数配置时，请使用 --rules 代替 --only。导出包含 macOS 13+、iOS 16+ 模拟器（均为构建机架构）及 iOS 16+ arm64。
+导出的组件可以作为 Xcode 本地 Swift Package 添加。选 AuroraScene 产品，Swift 源文件中写
+import AuroraScene。不应同时链接示例源码与同名二进制模块。未签名，未做真机运行承诺。
+复测已导出的示例：./Engine/verify-kit.command AuroraSceneKit
+不带参数则导出到临时目录再测。脚本新建独立的 SwiftPM 客户端，仅消费二进制包；
+在 Mac 和已启动的模拟器上执行，真机只编译链接。导入组件的项目不需要安装 LLVM 21。
+如需分发，分享原始源码 ZIP 或单独的组件 ZIP，不要分发生成的本机工具链。
+
+08  Xcode 工具链
+直接打开 Package.swift 运行 AuroraCheck 是原生对照，不会启用 Pass。
+「生成工具链.command」只在本目录生成 AuroraSwift08.xctoolchain，复用本机 Xcode。
+可直接执行 ./AuroraSwift08.xctoolchain/usr/bin/aurora-swift-check。
+不会安装或切换默认工具链；选中菜单也不会自动处理任意 App。

@@ -1,0 +1,54 @@
+#!/bin/bash
+# Compile one Swift module in isolation. Only publish successful builds.
+set -euo pipefail
+export TOOLCHAINS=com.apple.dt.toolchain.XcodeDefault
+root=$(cd "$(dirname "$0")" && pwd -P)
+if [[ $# -lt 4 ]]; then
+    echo 'usage: Engine/swift-module SDK MODULE NEW_DIRECTORY FILE_OR_SOURCE_DIR [SYMBOL ... | --only SYMBOL | --rules FILE | --explain]' >&2
+    exit 2
+fi
+sdk=$1; name=$2; out=$3; src=$4; shift 4
+arch=$(uname -m)
+case "$sdk" in
+    macosx) target="$arch-apple-macosx13.0";;
+    iphonesimulator) target="$arch-apple-ios16.0-simulator";;
+    iphoneos) target=arm64-apple-ios16.0;;
+    *) echo 'SDK: macosx | iphonesimulator | iphoneos' >&2; exit 2;;
+esac
+[[ $name =~ ^[a-zA-Z_][a-zA-Z_0-9]*$ && -n $out && -n $src ]] || exit 2
+[[ ! -e $out && ! -L $out ]] || { echo "输出已存在：$out" >&2; exit 3; }
+[[ $out == /* ]] || out=$PWD/$out
+[[ $src == /* ]] || src=$PWD/$src
+work=$(mktemp -d "$(dirname "$out")/.swift-module.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+stage="$work/build"
+mkdir -p "$stage/interface"
+files=()
+if [[ -f $src && $src == *.swift ]]; then
+    files+=("$src")
+elif [[ -d $src ]]; then
+    # NUL delimiters preserve spaces, non-ASCII characters and line breaks.
+    find "$src" -mindepth 1 -name '.*' -prune -o -type f -name '*.swift' -print0 |
+        LC_ALL=C sort -z > "$work/paths"
+    while IFS= read -r -d '' path; do files+=("$path"); done < "$work/paths"
+fi
+[[ ${#files[@]} -gt 0 ]] || { echo '请指定 Swift 文件或含 .swift 文件的源码目录' >&2; exit 2; }
+echo "module=$name sdk=$sdk sources=${#files[@]} target=$target"
+sys=$(xcrun --sdk "$sdk" --show-sdk-path)
+xcrun --sdk "$sdk" swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
+    -parse-as-library -sdk "$sys" -target "$target" -O -module-name "$name" \
+    -whole-module-optimization -enable-library-evolution -emit-module \
+    -emit-module-path "$stage/$name.swiftmodule" \
+    -emit-module-interface-path "$stage/interface/$name.swiftinterface" \
+    -verify-emitted-module-interface -emit-ir "${files[@]}" -o "$stage/Scene.ll"
+if [[ $# -eq 0 || ( $# -eq 1 && ${1:-} == --explain ) ]]; then
+    query=--list
+    if [[ $# == 1 ]]; then query=--explain; fi
+    "$root/aurora" "$query" "$stage/Scene.ll"
+else
+    "$root/aurora" "$stage/Scene.ll" "$stage/Result.ll" "$@"
+    xcrun --sdk "$sdk" clang -target "$target" -isysroot "$sys" -O2 -Xclang -disable-llvm-passes \
+        -x ir -c "$stage/Result.ll" -o "$stage/Scene.o"
+fi
+mkdir "$out"
+mv "$stage"/* "$out/"

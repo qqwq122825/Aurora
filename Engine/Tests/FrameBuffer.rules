@@ -1,0 +1,7 @@
+# Use only local arithmetic substitution in functions with memory effects.
+sub $s11FrameBuffer6sample_2at6offsets6UInt16VSgSayAFG_SiAFtF
+sub $s11FrameBuffer6update_2bys6UInt16VAEz_AEtF
+sub $s11FrameBuffer7combine_5first4lasts6UInt16VAFz_A2FtF
+sub $s11FrameBuffer6adjust_2at4maskSbSays6UInt16VGz_SiAFtF
+sub,split,fla,wrap $s11FrameBuffer4tone_4biass6UInt16VAE_AEtF
+sub $s11FrameBuffer6lookup_2ats6UInt16VSayAEG_SitF

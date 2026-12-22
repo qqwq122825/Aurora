@@ -1,0 +1,740 @@
+// Aurora 0.8: bounded numeric pipelines and local integer arithmetic edits.
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/Dominators.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InstIterator.h"
+#include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/NoFolder.h"
+#include "llvm/IR/Operator.h"
+#include "llvm/IR/Verifier.h"
+#include "llvm/Passes/PassBuilder.h"
+#include "llvm/Passes/PassPlugin.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Transforms/Scalar/Reg2Mem.h"
+#include "llvm/Transforms/Utils/LowerSwitch.h"
+#include "llvm/Transforms/Utils/PromoteMemToReg.h"
+#include <algorithm>
+#include <cstdlib>
+#include <random>
+#include <string>
+using namespace llvm;
+
+namespace {
+// The contract is on the emitted ABI, not the source spelling of Optional or
+// tuples.
+bool scalar(Type *T) {
+  return (T->isIntegerTy() && T->getIntegerBitWidth() <= 128) ||
+         T->isFloatTy() || T->isDoubleTy();
+}
+
+bool numeric(Type *T) {
+  if (scalar(T))
+    return true;
+  auto *S = dyn_cast<StructType>(T);
+  return S && !S->isOpaque() && S->getNumElements() &&
+         S->getNumElements() <= 4 && llvm::all_of(S->elements(), scalar);
+}
+
+bool numericIntrinsic(Intrinsic::ID ID) {
+  switch (ID) {
+  case Intrinsic::sadd_with_overflow:
+  case Intrinsic::uadd_with_overflow:
+  case Intrinsic::ssub_with_overflow:
+  case Intrinsic::usub_with_overflow:
+  case Intrinsic::smul_with_overflow:
+  case Intrinsic::umul_with_overflow:
+  case Intrinsic::smin:
+  case Intrinsic::smax:
+  case Intrinsic::umin:
+  case Intrinsic::umax:
+  case Intrinsic::fabs:
+  case Intrinsic::sqrt:
+  case Intrinsic::abs:
+  case Intrinsic::minnum:
+  case Intrinsic::maxnum:
+  case Intrinsic::minimum:
+  case Intrinsic::maximum:
+  case Intrinsic::expect:
+  case Intrinsic::expect_with_probability:
+    return true;
+  default:
+    return false;
+  }
+}
+
+// An empty reason means all operations belong to the supported numeric subset.
+// Preserve checked arithmetic, including Swift's trap on a failed precondition.
+StringRef rejection(Function &F) {
+  if (F.isDeclaration())
+    return "declaration";
+  if (F.isVarArg() || F.hasFnAttribute(Attribute::Naked) || F.hasOptNone() ||
+      F.hasFnAttribute(Attribute::StrictFP) || F.hasPersonalityFn())
+    return "attributes-or-ABI";
+  if (!numeric(F.getReturnType()))
+    return "return-type";
+  if (F.size() > 128 || F.getInstructionCount() > 1024)
+    return "size-limit";
+  unsigned SwitchCases = 0;
+  for (BasicBlock &BB : F) {
+    if (BB.hasAddressTaken())
+      return "address-taken";
+    for (Instruction &I : BB) {
+      if (auto *SW = dyn_cast<SwitchInst>(&I)) {
+        SwitchCases += SW->getNumCases();
+        if (SwitchCases > 64)
+          return "switch-limit";
+        continue;
+      }
+      if (isa<BranchInst, ReturnInst>(I))
+        continue;
+      if (isa<UnreachableInst>(I)) {
+        auto *Prev = dyn_cast_or_null<IntrinsicInst>(I.getPrevNode());
+        if (!Prev || Prev->getIntrinsicID() != Intrinsic::trap)
+          return "unreachable";
+        continue;
+      }
+      if (auto *Call = dyn_cast<CallInst>(&I)) {
+        if (Call->isMustTailCall() || Call->hasOperandBundles() ||
+            Call->isConvergent() || Call->isStrictFP())
+          return "call-attributes";
+        auto *II = dyn_cast<IntrinsicInst>(Call);
+        if (!II)
+          return "non-intrinsic-call";
+        if (II->getIntrinsicID() == Intrinsic::trap) {
+          if (!isa_and_nonnull<UnreachableInst>(I.getNextNode()))
+            return "trap-layout";
+          continue;
+        }
+        if (!numericIntrinsic(II->getIntrinsicID()))
+          return "unsupported-intrinsic";
+        if (!numeric(II->getType()))
+          return "intrinsic-result";
+        for (Value *V : II->args())
+          if (!scalar(V->getType()))
+            return "intrinsic-argument";
+        continue;
+      }
+      if (!isa<PHINode, BinaryOperator, ICmpInst, FCmpInst, SelectInst,
+               CastInst, FreezeInst, UnaryOperator, ExtractValueInst,
+               InsertValueInst>(I))
+        return I.getOpcodeName();
+      if (!numeric(I.getType()))
+        return "instruction-result";
+      for (Value *V : I.operands())
+        if (!numeric(V->getType()))
+          return "operand-type";
+    }
+  }
+  return {};
+}
+
+// Use the same predicate for the capability report and the actual work list.
+bool isSubCandidate(const BinaryOperator &Op) {
+  if (!Op.getType()->isIntegerTy() || !scalar(Op.getType()))
+    return false;
+  switch (Op.getOpcode()) {
+  case Instruction::Add:
+  case Instruction::Sub:
+    return !Op.hasNoSignedWrap() && !Op.hasNoUnsignedWrap();
+  case Instruction::And:
+  case Instruction::Xor:
+    return true;
+  case Instruction::Or:
+    return !cast<PossiblyDisjointInst>(&Op)->isDisjoint();
+  default:
+    return false;
+  }
+}
+
+// Local arithmetic edits do not need a control-flow or ABI rewrite. Keep the
+// broader numeric pipeline unavailable for functions with side effects.
+StringRef localRejection(Function &F) {
+  if (F.isDeclaration() || F.isVarArg() || F.hasFnAttribute(Attribute::Naked) ||
+      F.hasOptNone() || F.hasFnAttribute(Attribute::StrictFP) ||
+      F.hasPersonalityFn() || F.size() > 128 ||
+      F.getInstructionCount() > 1024 ||
+      !(numeric(F.getReturnType()) || F.getReturnType()->isVoidTy()) ||
+      (F.getCallingConv() != CallingConv::C &&
+       F.getCallingConv() != CallingConv::Swift))
+    return "attributes-size-or-ABI";
+  for (const auto &A : F.args())
+    if (A.hasAttribute(Attribute::SwiftError) ||
+        A.hasAttribute(Attribute::SwiftAsync))
+      return "swift-async-or-error";
+
+  bool Candidate = false, Mixed = false;
+  unsigned Cases = 0;
+  for (auto &BB : F) {
+    if (BB.hasAddressTaken() || BB.isEHPad())
+      return "address-or-EH";
+    for (auto &I : BB) {
+      if (auto *Op = dyn_cast<BinaryOperator>(&I)) {
+        Candidate |= isSubCandidate(*Op);
+      } else if (auto *L = dyn_cast<LoadInst>(&I)) {
+        if (!L->isSimple())
+          return L->isAtomic() ? "atomic" : "volatile";
+        Mixed = true;
+      } else if (auto *S = dyn_cast<StoreInst>(&I)) {
+        if (!S->isSimple())
+          return S->isAtomic() ? "atomic" : "volatile";
+        Mixed = true;
+      } else if (auto *C = dyn_cast<CallInst>(&I)) {
+        if (!C->getCalledFunction() || C->isInlineAsm())
+          return "indirect-or-asm";
+        if (C->isMustTailCall() || C->isConvergent() ||
+            C->hasOperandBundles() || C->isStrictFP() ||
+            C->getFunctionType()->isVarArg() ||
+            (C->getCallingConv() != CallingConv::C &&
+             C->getCallingConv() != CallingConv::Swift))
+          return "call-attributes";
+        for (unsigned i = 0; i < C->arg_size(); ++i)
+          if (C->paramHasAttr(i, Attribute::SwiftAsync) ||
+              C->paramHasAttr(i, Attribute::SwiftError))
+            return "swift-async-or-error";
+        if (auto *II = dyn_cast<IntrinsicInst>(C)) {
+          auto ID = II->getIntrinsicID();
+          if (ID == Intrinsic::trap) {
+            if (!isa_and_nonnull<UnreachableInst>(I.getNextNode()))
+              return "trap-layout";
+          } else if (!numericIntrinsic(ID) && ID != Intrinsic::lifetime_start &&
+                     ID != Intrinsic::lifetime_end)
+            return "intrinsic";
+        } else
+          Mixed = true;
+      } else if (auto *SW = dyn_cast<SwitchInst>(&I)) {
+        Cases += SW->getNumCases();
+        if (Cases > 64)
+          return "switch-limit";
+      } else if (isa<UnreachableInst>(I)) {
+        auto *Prev = dyn_cast_or_null<IntrinsicInst>(I.getPrevNode());
+        if (!Prev || Prev->getIntrinsicID() != Intrinsic::trap)
+          return "unreachable";
+      } else if (!isa<ReturnInst, BranchInst, GetElementPtrInst, PHINode,
+                      ICmpInst, FCmpInst, SelectInst, CastInst, FreezeInst,
+                      AllocaInst, UnaryOperator, ExtractValueInst,
+                      InsertValueInst>(I))
+        return I.getOpcodeName();
+    }
+  }
+  if (!Mixed)
+    return "not-a-mixed-function";
+  if (!Candidate)
+    return "no-eligible-integer-op";
+  return {};
+}
+
+// Within a local edit these objects must retain their identity and order.
+// A store's data operand can refer to a new expression, not a new destination.
+using Shape = SmallVector<const Value *, 32>;
+Shape protectedShape(Function &F) {
+  Shape S;
+  for (auto &BB : F) {
+    S.push_back(&BB);
+    for (auto &I : BB) {
+      if (isa<BinaryOperator>(I))
+        continue;
+      S.push_back(&I);
+      if (auto *C = dyn_cast<CallInst>(&I))
+        S.push_back(C->getCalledOperand());
+      if (auto *L = dyn_cast<LoadInst>(&I))
+        S.push_back(L->getPointerOperand());
+      if (auto *W = dyn_cast<StoreInst>(&I))
+        S.push_back(W->getPointerOperand());
+      if (I.isTerminator())
+        for (unsigned i = 0; i < I.getNumSuccessors(); ++i)
+          S.push_back(I.getSuccessor(i));
+    }
+  }
+  return S;
+}
+
+// Use each operand once, including undef. Don't transfer wrap/disjoint flags
+// to expressions for which the corresponding flags would not be valid.
+unsigned substitute(Function &F) {
+  SmallVector<BinaryOperator *> Work;
+  for (Instruction &I : instructions(F))
+    if (auto *Op = dyn_cast<BinaryOperator>(&I); Op && isSubCandidate(*Op))
+      Work.push_back(Op);
+  unsigned Count = 0;
+  for (auto *Op : Work) {
+    IRBuilder<NoFolder> B(Op);
+    Value *L = Op->getOperand(0), *R = Op->getOperand(1), *New;
+    switch (Op->getOpcode()) {
+    case Instruction::Add:
+    case Instruction::Sub:
+      New = Op->getOpcode() == Instruction::Add
+                ? B.CreateSub(L, B.CreateNeg(R))
+                : B.CreateAdd(L, B.CreateNeg(R));
+      break;
+    case Instruction::And:
+      New = B.CreateNot(B.CreateOr(B.CreateNot(L), B.CreateNot(R)));
+      break;
+    case Instruction::Or:
+      New = B.CreateNot(B.CreateAnd(B.CreateNot(L), B.CreateNot(R)));
+      break;
+    case Instruction::Xor:
+      New = B.CreateXor(B.CreateNot(L), B.CreateNot(R));
+      break;
+    default:
+      continue;
+    }
+    Op->replaceAllUsesWith(New);
+    Op->eraseFromParent();
+    ++Count;
+  }
+  return Count;
+}
+
+unsigned splitBlocks(Function &F) {
+  SmallVector<Instruction *> Cuts;
+  for (BasicBlock &BB : F) {
+    auto First = BB.getFirstNonPHIIt();
+    auto N = std::distance(First, BB.getTerminator()->getIterator());
+    if (N >= 2)
+      Cuts.push_back(&*std::next(First, N / 2));
+  }
+  for (auto *I : Cuts)
+    I->getParent()->splitBasicBlock(I->getIterator(), "aurora.part");
+  return Cuts.size();
+}
+
+unsigned flatten(Function &F, FunctionAnalysisManager &AM, unsigned Seed) {
+  if (F.size() < 2)
+    return 0;
+  // Remove PHIs and cross-block SSA uses before changing predecessor sets.
+  AM.invalidate(F, PreservedAnalyses::none());
+  auto PA = LowerSwitchPass().run(F, AM);
+  AM.invalidate(F, PA);
+  RegToMemPass().run(F, AM);
+  AM.invalidate(F, PreservedAnalyses::none());
+  auto &Ctx = F.getContext();
+  BasicBlock *Entry = &F.getEntryBlock();
+  SmallVector<BasicBlock *> Cases;
+  for (auto &BB : F)
+    if (&BB != Entry)
+      Cases.push_back(&BB);
+  std::mt19937 RNG(Seed);
+  for (size_t I = Cases.size(); I > 1; --I)
+    std::swap(Cases[I - 1], Cases[RNG() % I]);
+
+  auto *Hub =
+      BasicBlock::Create(Ctx, "aurora.dispatch", &F, Entry->getNextNode());
+  auto *Bad = BasicBlock::Create(Ctx, "aurora.invalid", &F);
+  IRBuilder<>(Bad).CreateUnreachable();
+  IRBuilder<> B(Hub);
+  auto *State = B.CreatePHI(B.getInt32Ty(), Cases.size() + 1, "aurora.state");
+  auto *Switch = B.CreateSwitch(State, Bad, Cases.size());
+  DenseMap<BasicBlock *, ConstantInt *> IDs;
+  for (auto *BB : Cases) {
+    auto *ID = B.getInt32(IDs.size() + 1);
+    IDs[BB] = ID;
+    Switch->addCase(ID, BB);
+  }
+  Cases.push_back(Entry);
+  for (auto *BB : Cases) {
+    auto *Br = dyn_cast<BranchInst>(BB->getTerminator());
+    if (!Br)
+      continue; // return
+    IRBuilder<> At(Br);
+    Value *Next = IDs.lookup(Br->getSuccessor(0));
+    if (Br->isConditional())
+      Next = At.CreateSelect(Br->getCondition(), Next,
+                             IDs.lookup(Br->getSuccessor(1)));
+    State->addIncoming(Next, BB);
+    At.CreateBr(Hub);
+    Br->eraseFromParent();
+  }
+  return Switch->getNumCases();
+}
+
+// The numeric gate forbids pre-existing allocas. Rebuild scalar SSA after
+// changing predecessors without retaining any reg2mem scratch slots in the IR.
+unsigned restoreSSA(Function &F) {
+  SmallVector<AllocaInst *> Slots;
+  for (auto &I : F.getEntryBlock())
+    if (auto *A = dyn_cast<AllocaInst>(&I); A && isAllocaPromotable(A))
+      Slots.push_back(A);
+  if (Slots.empty())
+    return 0;
+  DominatorTree DT(F);
+  PromoteMemToReg(Slots, DT);
+  return Slots.size();
+}
+
+// Keep public linkage, metadata and the calling convention on the original
+// entry point. No indirection or runtime lookup is required.
+bool canWrap(Function &F) {
+  if (F.getSubprogram() || F.hasPersonalityFn() ||
+      F.hasFnAttribute(Attribute::AlwaysInline) ||
+      (F.getCallingConv() != CallingConv::C &&
+       F.getCallingConv() != CallingConv::Swift))
+    return false;
+  for (Argument &A : F.args())
+    if (!numeric(A.getType()) &&
+        !(A.hasAttribute(Attribute::SwiftSelf) && A.use_empty()))
+      return false;
+  return true;
+}
+
+void wrap(Function &F) {
+  auto &C = F.getContext();
+  auto *Body = Function::Create(
+      F.getFunctionType(), GlobalValue::InternalLinkage, F.getAddressSpace(),
+      F.getName() + ".aurora", F.getParent());
+  Body->setCallingConv(F.getCallingConv());
+  Body->setAttributes(F.getAttributes());
+  Body->addFnAttr(Attribute::NoInline);
+  SmallVector<Value *> Args;
+  SmallVector<AttributeSet> ArgAttrs;
+  for (Argument &A : F.args()) {
+    Args.push_back(&A);
+    ArgAttrs.push_back(F.getAttributes().getParamAttrs(A.getArgNo()));
+    A.replaceAllUsesWith(Body->getArg(A.getArgNo()));
+  }
+  Body->splice(Body->end(), &F);
+  IRBuilder<> B(BasicBlock::Create(C, "entry", &F));
+  auto *Call = B.CreateCall(Body, Args);
+  Call->setCallingConv(F.getCallingConv());
+  Call->setAttributes(AttributeList::get(
+      C, AttributeSet(), F.getAttributes().getRetAttrs(), ArgAttrs));
+  B.CreateRet(Call);
+}
+
+struct Plan {
+  Function *Fn;
+  bool SSA = false;
+  bool Sub = false, Split = false, Fla = false, Wrap = false, Local = false;
+};
+
+bool addPlan(Module &M, SmallVectorImpl<Plan> &Work, StringRef Name,
+             StringRef Options) {
+  auto reject = [&](const Twine &Reason) {
+    M.getContext().emitError(Twine("Aurora: ") + Name + ": " + Reason);
+    return false;
+  };
+  auto *Fn = M.getFunction(Name);
+  if (!Fn)
+    return reject("unknown function");
+  if (llvm::any_of(Work, [Fn](const Plan &P) { return P.Fn == Fn; }))
+    return reject("duplicate function");
+  Plan P{Fn};
+  SmallVector<StringRef> Steps;
+  Options.split(Steps, ',');
+  for (auto S : Steps) {
+    if (S == "ssa") {
+      if (P.SSA)
+        return reject("duplicate step: ssa");
+      P.SSA = true;
+      continue;
+    }
+    bool *Flag = S == "sub"     ? &P.Sub
+                 : S == "split" ? &P.Split
+                 : S == "fla"   ? &P.Fla
+                 : S == "wrap"  ? &P.Wrap
+                                : nullptr;
+    if (!Flag || *Flag)
+      return reject(Twine("unknown or duplicate step: ") + S);
+    *Flag = true;
+  }
+  if (P.SSA && P.Fla)
+    return reject("choose ssa or fla, not both");
+  if (P.SSA)
+    P.Fla = true;
+  StringRef Why = rejection(*Fn);
+  if (!Why.empty()) {
+    if (StringRef LocalWhy = localRejection(*Fn); !LocalWhy.empty())
+      return reject(Twine(Why) + "; local: " + LocalWhy);
+    if (!P.Sub || P.Split || P.Fla || P.Wrap)
+      return reject(Twine("only sub is supported here: ") + Why);
+    P.Local = true;
+  }
+  if (P.Wrap && !canWrap(*Fn))
+    return reject("wrapper ABI unsupported");
+  Work.push_back(P);
+  return true;
+}
+
+// Source selection is opt-in. A negative marker wins regardless of declaration
+// order. Ignore other tools' attributes; fail on unknown Aurora-prefixed names.
+struct SourceFlags {
+  unsigned Enable = 0, Disable = 0;
+};
+
+bool readAnnotations(Module &M, SmallVectorImpl<Plan> &Work, Function *Only) {
+  auto fail = [&](const Twine &Message) {
+    M.getContext().emitError(Twine("Aurora annotations: ") + Message);
+    return false;
+  };
+  if ((!Only && std::getenv("AURORA_PASSES")) ||
+      std::getenv("AURORA_SYMBOLS") || std::getenv("AURORA_RULES_FILE"))
+    return fail("cannot combine source markers with other selectors");
+
+  DenseMap<Function *, SourceFlags> Flags;
+  SmallVector<IntrinsicInst *> Markers;
+  auto collect = [&](Function *Fn, StringRef Name) -> bool {
+    bool Strict = Name.consume_front("aurora:");
+    bool Negative = Name.consume_front("no");
+    unsigned Bit = Name == "sub"                    ? 1
+                   : Name == "split"                ? 2
+                   : Name == "fla"                  ? 4
+                   : Name == "fw" || Name == "wrap" ? 8
+                                                    : 0;
+    if (!Bit) {
+      if (Strict || Name == "bcf" || Name == "fco" || Name == "indibr")
+        return fail(Twine("unsupported flag: ") + Name);
+      return true;
+    }
+    if (!Fn || Fn->isDeclaration())
+      return fail("a function definition is required");
+    SourceFlags &State = Flags[Fn];
+    (Negative ? State.Disable : State.Enable) |= Bit;
+    return true;
+  };
+
+  if (auto *Global = M.getNamedGlobal("llvm.global.annotations")) {
+    if (!Global->hasInitializer())
+      return fail("uninitialized annotation table");
+    auto *Table = dyn_cast<ConstantArray>(Global->getInitializer());
+    if (!Table)
+      return fail("invalid annotation table");
+    for (auto &Operand : Table->operands()) {
+      auto *Record = dyn_cast<ConstantStruct>(Operand.get());
+      if (!Record || Record->getNumOperands() < 2)
+        return fail("malformed annotation");
+      auto *Fn = dyn_cast<Function>(Record->getOperand(0)->stripPointerCasts());
+      if (!Fn || (Only && Only != Fn))
+        continue; // variables and non-selected functions
+      StringRef Name;
+      if (!getConstantStringInfo(Record->getOperand(1), Name))
+        return fail("expected a constant string");
+      if (!collect(Fn, Name))
+        return false;
+    }
+  }
+
+  // Method markers are compiler intrinsics with a reserved prefix, never
+  // ordinary functions identified merely by their spelling.
+  for (auto &F : M) {
+    if (Only && Only != &F)
+      continue;
+    for (auto &I : instructions(F)) {
+      auto *II = dyn_cast<IntrinsicInst>(&I);
+      if (!II || II->getIntrinsicID() != Intrinsic::annotation)
+        continue;
+      StringRef Name;
+      if (!getConstantStringInfo(II->getArgOperand(1), Name) ||
+          !Name.starts_with("aurora:"))
+        continue;
+      auto *V = dyn_cast<ConstantInt>(II->getArgOperand(0));
+      if (!V || !V->isZero() || !II->use_empty() ||
+          !II->getType()->isIntegerTy(32))
+        return fail("marker must be an unused i32 annotation of zero");
+      if (!collect(&F, Name))
+        return false;
+      Markers.push_back(II);
+    }
+  }
+  if (!Only && Flags.empty())
+    return fail("no recognized function markers");
+  for (auto *II : Markers)
+    II->eraseFromParent();
+
+  // Exact selection never adds a wrapper or expands to other flagged symbols.
+  // Honor negative source markers even under command-line selection.
+  if (Only) {
+    const char *Explicit = std::getenv("AURORA_PASSES");
+    const char *Default = rejection(*Only).empty() ? "sub,split,ssa" : "sub";
+    if (!addPlan(M, Work, Only->getName(), Explicit ? Explicit : Default))
+      return false;
+    auto P = Work.front();
+    if (P.Wrap)
+      return fail("--only does not create wrappers");
+    unsigned Mask =
+        unsigned(P.Sub) | (unsigned(P.Split) << 1) | (unsigned(P.Fla) << 2);
+    if (Mask & Flags.lookup(Only).Disable)
+      return fail("--only conflicts with a negative annotation");
+    return Work.size() == 1;
+  }
+
+  static constexpr const char *Names[] = {"sub", "split", "fla", "wrap"};
+  for (auto &F : M) {
+    auto It = Flags.find(&F);
+    if (It == Flags.end())
+      continue;
+    unsigned Active = It->second.Enable & ~It->second.Disable;
+    if (!Active)
+      continue;
+    std::string Options;
+    for (unsigned I = 0; I != 4; ++I)
+      if (Active & (1u << I)) {
+        if (!Options.empty())
+          Options += ',';
+        Options += Names[I];
+      }
+    if (!addPlan(M, Work, F.getName(), Options))
+      return false;
+  }
+  return !Work.empty() || fail("all requested steps were disabled");
+}
+
+bool readPlans(Module &M, SmallVectorImpl<Plan> &Work) {
+  auto fail = [&](const Twine &Message) {
+    M.getContext().emitError(Twine("Aurora: ") + Message);
+    return false;
+  };
+  const char *Options = std::getenv("AURORA_PASSES");
+  const char *Names = std::getenv("AURORA_SYMBOLS");
+  if (const char *File = std::getenv("AURORA_RULES_FILE")) {
+    if (Options || Names)
+      return fail("use either rules or global options, not both");
+    auto Buffer = MemoryBuffer::getFile(File);
+    if (!Buffer)
+      return fail("cannot read rules file");
+    StringRef Rest = (*Buffer)->getBuffer();
+    unsigned LineNo = 0;
+    while (!Rest.empty()) {
+      auto [Line, Tail] = Rest.split('\n');
+      Rest = Tail;
+      ++LineNo;
+      Line = Line.trim();
+      if (Line.empty() || Line.starts_with("#"))
+        continue;
+      size_t Cut = Line.find_first_of(" \t");
+      if (Cut == StringRef::npos)
+        return fail(Twine("invalid rule at line ") + Twine(LineNo));
+      auto Steps = Line.take_front(Cut);
+      auto Name = Line.drop_front(Cut).trim();
+      if (!addPlan(M, Work, Name, Steps))
+        return false;
+    }
+  } else if (Names && *Names) {
+    SmallVector<StringRef> Targets;
+    StringRef(Names).split(Targets, '\n');
+    for (auto Name : Targets)
+      if (!addPlan(M, Work, Name, Options ? Options : "sub,split,fla,wrap"))
+        return false;
+  }
+  return !Work.empty() || fail("empty allowlist");
+}
+
+struct AuroraPass : PassInfoMixin<AuroraPass> {
+  explicit AuroraPass(bool Clang = false) : FromClang(Clang) {}
+  bool FromClang;
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &MA) {
+    if (const char *Mode = std::getenv("AURORA_QUERY")) {
+      bool Explain = StringRef(Mode) == "explain";
+      for (auto &F : M) {
+        if (F.isDeclaration())
+          continue;
+        StringRef Why = rejection(F);
+        if (Why.empty())
+          outs() << F.getName() << "\tblocks=" << F.size()
+                 << "\twrap=" << (canWrap(F) ? "yes" : "no") << "\n";
+        else if (StringRef LocalWhy = localRejection(F); LocalWhy.empty())
+          outs() << F.getName() << "\tblocks=" << F.size()
+                 << "\twrap=no\tpasses=sub\tscope=local\tlimit=" << Why << "\n";
+        else if (Explain)
+          outs() << F.getName() << "\trejected=" << Why
+                 << "\tlocal-rejected=" << LocalWhy << "\n";
+      }
+      return PreservedAnalyses::all();
+    }
+    unsigned Seed = 1;
+    if (auto *S = std::getenv("AURORA_SEED");
+        S && StringRef(S).getAsInteger(10, Seed)) {
+      M.getContext().emitError("invalid seed: use UInt32");
+      return PreservedAnalyses::all();
+    }
+    SmallVector<Plan> Work;
+    Function *Only = nullptr;
+    if (const char *Name = std::getenv("AURORA_ONLY")) {
+      Only = M.getFunction(Name);
+      if (!Only || Only->isDeclaration()) {
+        M.getContext().emitError("--only requires one exact defined IR symbol");
+        return PreservedAnalyses::all();
+      }
+    }
+    bool Annotated = FromClang || Only || std::getenv("AURORA_ANNOTATIONS");
+    if (Annotated) {
+      if (!readAnnotations(M, Work, Only))
+        return PreservedAnalyses::none();
+    } else if (!readPlans(M, Work))
+      return PreservedAnalyses::all();
+    auto &Log = FromClang ? errs() : outs();
+    auto &AM = MA.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
+    for (auto P : Work) {
+      Function *F = P.Fn;
+      auto Before = F->size();
+      Shape BeforeShape;
+      if (P.Local)
+        BeforeShape = protectedShape(*F);
+      unsigned Sub = P.Sub ? substitute(*F) : 0;
+      unsigned Split = P.Split ? splitBlocks(*F) : 0;
+      unsigned Cases = P.Fla ? flatten(*F, AM, Seed) : 0;
+      unsigned Promoted = P.SSA ? restoreSSA(*F) : 0;
+      if (P.SSA && llvm::any_of(instructions(*F), [](Instruction &I) {
+            return isa<AllocaInst>(I);
+          })) {
+        M.getContext().emitError(
+            "unexpected stack slots after SSA reconstruction");
+        return PreservedAnalyses::none();
+      }
+      AM.invalidate(*F, PreservedAnalyses::none());
+      auto After = F->size();
+      if (P.Wrap)
+        wrap(*F);
+      if (P.Local && (BeforeShape != protectedShape(*F) || !Sub)) {
+        M.getContext().emitError("local structure check failed: " +
+                                 F->getName());
+        return PreservedAnalyses::none();
+      }
+      if (!(Sub || Split || Cases || P.Wrap) || verifyFunction(*F, &errs())) {
+        M.getContext().emitError("unchanged or invalid function: " +
+                                 F->getName());
+        return PreservedAnalyses::none();
+      }
+      Log << "Aurora ";
+      Log.write_escaped(F->getName());
+      Log << " sub=" << Sub << " split=" << Split << " cases=" << Cases
+          << " blocks=" << Before << "->" << After
+          << " wrap=" << unsigned(P.Wrap) << " seed=" << Seed
+          << (P.Local ? " scope=local shape=ok" : "")
+          << (P.SSA ? " ssa=1 promoted=" + std::to_string(Promoted) : "")
+          << (Only        ? " source=only"
+              : Annotated ? " source=annotation"
+                          : "")
+          << "\n";
+    }
+    if (FromClang && verifyModule(M, &errs()))
+      M.getContext().emitError("Aurora: invalid module after annotated build");
+    return PreservedAnalyses::none();
+  }
+};
+} // namespace
+extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
+  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.8.0", [](PassBuilder &P) {
+            // Do not change an ordinary compilation just because the plugin
+            // was loaded. The driver opts in only for this compiler process.
+            if (const auto *A = std::getenv("AURORA_CLANG_ANNOTATIONS");
+                A && StringRef(A) == "1") {
+              P.registerOptimizerLastEPCallback([](ModulePassManager &PM,
+                                                   OptimizationLevel,
+                                                   ThinOrFullLTOPhase Phase) {
+                if (Phase == ThinOrFullLTOPhase::None)
+                  PM.addPass(AuroraPass(true));
+              });
+            }
+            P.registerPipelineParsingCallback(
+                [](StringRef Name, ModulePassManager &PM,
+                   ArrayRef<PassBuilder::PipelineElement>) {
+                  if (Name != "aurora")
+                    return false;
+                  PM.addPass(AuroraPass());
+                  return true;
+                });
+          }};
+}
