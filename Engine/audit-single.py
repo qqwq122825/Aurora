@@ -16,7 +16,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 TOOLS = Path(os.environ.get('LLVM_ROOT', '/opt/homebrew/opt/llvm@21')) / 'bin'
 sys.dont_write_bytecode = True
-from instruction_review import TARGET, definitions, review
+from instruction_review import TARGET, definitions, review, strict_archive_peers
 DEMO = '$s11AuroraScene12PreviewCurveV5levelys5UInt8Vs6UInt16VF'
 CXX = {'.cc', '.cpp', '.cxx', '.mm'}
 CLANG = CXX | {'.c', '.m'}
@@ -55,6 +55,8 @@ def options():
     p.add_argument('--passes', help='comma-separated subset of sub,split,fla,ssa')
     p.add_argument('--sub-ops', help='plus-separated subset of add,sub,mul,and,or,xor')
     p.add_argument('--split-num', choices=[str(n) for n in range(1, 11)])
+    p.add_argument('--strict-peers', action='store_true',
+                   help='require complete, byte-identical non-target archive definitions before client compilation')
     p.add_argument('--run-client', type=Path, metavar='TRUSTED_SOURCE',
                    help='compile a trusted local test client once, then link and run it twice')
     args = p.parse_args()
@@ -64,7 +66,7 @@ def options():
     args.out = args.out.absolute()
     if os.path.lexists(args.out) or not args.out.parent.is_dir():
         p.error('output must be a new directory under an existing parent')
-    args.demo = len(sys.argv) == 2
+    args.demo = len(sys.argv) == 2 + int(args.strict_peers)
     if args.demo:
         args.source = ROOT/'Sources/AuroraScene'
         args.module = 'AuroraScene'
@@ -401,8 +403,6 @@ def audit(args, out):
     symbol = native(args.only)
     peers = {native(n) for n in before}
     base = args.module or 'Module'
-    link = link_command(args, build, sdk, run) if args.run_client else None
-    results = []
     for kind in ('Plain', 'Only'):
         folder = out/kind
         folder.mkdir()
@@ -422,7 +422,18 @@ def audit(args, out):
         info = dict(archive=machine(member, folder/'archive', run, symbol, peers),
                     archive_sha256=sha(archive.read_bytes()),
                     archive_bytes=archive.stat().st_size, member_sha256=sha(extracted))
-        if link:
+        report['builds'][kind] = info
+
+    # Never compile or run a client before both archives pass the requested gate.
+    if args.strict_peers:
+        report['strict_peers'] = True
+        strict_archive_peers(out, report)
+    link = link_command(args, build, sdk, run) if args.run_client else None
+    if link:
+        results = []
+        for kind, info in report['builds'].items():
+            folder = out/kind
+            archive = folder/('lib'+base+'.a')
             exe = folder/'Client'
             run(*link, archive, '-o', exe)
             info['executable'] = machine(exe, folder/'linked', run, symbol, peers, linked=True)
@@ -434,8 +445,6 @@ def audit(args, out):
             (folder/'stdout.bin').write_bytes(result)
             if args.demo:
                 require(b'inputs=65536 mismatch=0 sum=10807296' in result, 'unexpected demo output')
-        report['builds'][kind] = info
-    if link:
         require(results[0] == results[1], 'client stdout differs between Plain and Only')
         report['runtime'] = 'matched'
         report['client_object_sha256'] = sha((build/'Client.o').read_bytes())
@@ -460,7 +469,7 @@ def render(out, report):
     plain, only = report['builds'].values()
     comparison = report['comparison']
     heading = '相同' if comparison['archive']['target_equal'] else '不同'
-    md = ['# Aurora 0.35.9 · 单函数静态对照', '',
+    md = ['# Aurora 0.36.0 · 单函数静态对照', '',
           f'**静态库中目标符号的指令字节{heading}。** 统一使用同一份优化后的 IR 和同一后端。',
           f'共 {report["defined"]} 个原始函数定义，只有指定函数的 IR 发生变化，未增删函数。', '',
           '~~~text', *([report['signature']] if report['signature'] else []), report['symbol'], report['stats'].strip(), '~~~', '',
@@ -476,6 +485,9 @@ def render(out, report):
                       m['branches'], m['conditional'], m['backward'], m['indirect']))
     md += ['', '## 对照与限制', '', '- 以 __text 的末地址为上限，不计入相邻的链接器桩。']
     md.append('- 离线范围复核：两份静态库的完整摘要、实际成员、原始对象及两份 IR 定义对照均已核对。')
+    if 'peer_check' in report['instruction_review']:
+        count = report['instruction_review']['peer_check']['verified']
+        md.append(f'- 严格单函数复核：静态库中全部 {count} 个非目标定义均已定位，指令区间逐字节一致。不要求链接后地址相同。')
     if report['objc_arc']:
         md.append('- 目标源码启用 Objective-C ARC；两组从同一份 IR 构建。')
     if report['client_arc']:

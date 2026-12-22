@@ -1,4 +1,4 @@
-AURORA   /   Swift + LLVM 21   ·   0.35.9
+AURORA   /   Swift + LLVM 21   ·   0.36.0
 适用于 macOS 的源码预览，独立实现，不是 Hikari 的完整移植版。
 
 01  只处理一个函数（推荐）
@@ -10,6 +10,7 @@ AURORA   /   Swift + LLVM 21   ·   0.35.9
 多文件静态库用完整签名选择时，需保留 Signatures.json 以复核全库优化前后唯一性。旧签名库只做普通复核，严格模式需重建。
 已生成报告可用 ./Aurora.command --review 报告目录 只读复核。source-swap 仅表示源寄存器互换，不代表更难阅读。
 链接后非目标函数有变化时，可加 --relocations 核对两份归档中的重定位位置。这不判定语义等价。
+若要求静态库中所有非目标函数的指令字节一致，执行 ./Aurora.command --audit 新目录 --strict-peers。缺失或变化均不发布。已有第 2 版报告可用 --review 目录 --strict-peers 复核。
 也可执行 ./Aurora.command --audit 新目录。需要 Apple Silicon Mac、Python 3 和下述编译环境。
 Plain/ 和 Only/ 分别保存静态库、链接后的独立客户端和目标函数汇编。
 在源码目录执行 python3 Engine/verify-archives.py 可重建两次，分别检查两份对照库和三份 XCFramework 静态库是否可重复。

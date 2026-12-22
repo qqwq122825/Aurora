@@ -377,6 +377,49 @@ def correlate_sites(native, snapshots, tables):
                 covered=covered, unresolved=unresolved)
 
 
+def load_text_ranges():
+    import sys
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        from mach_object import text_ranges
+    finally:
+        sys.path.pop(0)
+    return text_ranges
+
+
+def require_same_peers(target, before, after):
+    check(target in before and before.keys() == after.keys(), 'incomplete archive peer set')
+    changed = sorted(n for n in before if n != target and before[n] != after[n])
+    check(not changed, 'neighbor bytes changed: ' + ', '.join(changed))
+    return dict(layer='archive', verified=len(before)-1)
+
+
+def strict_archive_peers(root, report):
+    """Independently read the Mach-O symbols, not just the saved nm listings."""
+    text_ranges = load_text_ranges()
+    check(report['schema'] == 2, 'strict peers require a version 2 audit')
+    names = definitions(root/'Build'/'Normal.ll')
+    base = report['module'] or 'Module'
+    check(re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', base), 'invalid module name')
+    snapshots = []
+    for kind in ('Plain', 'Only'):
+        info = report['builds'][kind]
+        raw = read(root/kind/('lib'+base+'.a'))
+        check(sha(raw) == info['archive_sha256'], 'archive digest mismatch')
+        obj = archive_object(raw, (base+'.o').encode())
+        check(sha(obj) == info['member_sha256'], 'member digest mismatch')
+        try:
+            ranges = text_ranges(obj, 'macosx', names)
+        except ValueError as exc:
+            raise ValueError(f'incomplete archive peer coverage ({kind}): {exc}') from exc
+        hashes = {(n if n.startswith(('+[', '-[')) else '_'+n): sha(code)
+                  for n, code in ranges.items()}
+        check(len(ranges) == len(hashes) == len(names) and hashes == info['archive']['nearby'],
+              'incomplete archive peer coverage or symbol table mismatch: ' + kind)
+        snapshots.append(ranges)
+    return require_same_peers(report['symbol'], *snapshots)
+
 def review(root, report, scope=False, relocations=False):
     check(type(report['schema']) is int and report['schema'] in (1, 2) and
           report['target'] == TARGET, 'unsupported audit format')
@@ -433,6 +476,9 @@ def review(root, report, scope=False, relocations=False):
                                archives='full-digest' if report['schema'] == 2 else 'member-only',
                                layers={k: peer_review(k, native, snapshots[k], peers, report)
                                        for k in layers})
+    if 'strict_peers' in report:
+        check(report['strict_peers'] is True, 'invalid strict peer policy')
+        result['peer_check'] = strict_archive_peers(root, report)
     if relocations:
         result['relocations'] = relocation_review(root, report, native, snapshots)
     return result
@@ -493,13 +539,7 @@ def library_selection(root, report, strict):
 
 def review_library(root, report, strict):
     """Validate the archived bytes, not paths, commands or disassembly from the report."""
-    import sys
-    sys.dont_write_bytecode = True
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    try:
-        from mach_object import text_ranges
-    finally:
-        sys.path.pop(0)
+    text_ranges = load_text_ranges()
 
     current = 'library_schema' in report or 'selected_ir_sha256' in report
     if current:
@@ -558,6 +598,8 @@ def review_library(root, report, strict):
 def main():
     parser = argparse.ArgumentParser(prog='./Aurora.command --review')
     parser.add_argument('directory', type=Path)
+    parser.add_argument('--strict-peers', action='store_true',
+                        help='require complete, byte-identical non-target archive definitions')
     parser.add_argument('--scope', action='store_true',
                         help='check legacy audit scope; libraries require unchanged neighbors and evidence for signature selectors')
     parser.add_argument('--relocations', action='store_true',
@@ -570,7 +612,9 @@ def main():
         check(isinstance(report, dict), 'expected a report object')
         if 'schema' not in report and 'members' in report:
             check(not args.relocations, 'relocations require a linked single-function audit')
-            result = review_library(root, report, args.scope)
+            result = review_library(root, report, args.scope or args.strict_peers)
+            if args.strict_peers:
+                result['peer_check'] = dict(layer='archive', verified=result['scope']['unchanged_neighbors'])
         else:
             result = review(root, report, args.scope, args.relocations)
             saved = dict(result)
@@ -579,6 +623,8 @@ def main():
                 saved.pop('scope', None)
             if result['verification'] == 'file-offset' or 'instruction_review' in report:
                 check(saved == report['instruction_review'], 'saved review differs')
+            if args.strict_peers and 'peer_check' not in result:
+                result['peer_check'] = strict_archive_peers(root, report)
     except (KeyError, TypeError, ValueError, OSError, RecursionError) as exc:
         parser.error('invalid or incomplete audit: ' + str(exc))
     print(json.dumps(result, indent=2))

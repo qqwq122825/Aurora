@@ -1,4 +1,4 @@
-# Aurora 0.35.9
+# Aurora 0.36.0
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -94,6 +94,20 @@ ctest --test-dir .build/regression -V
 |`displacement_only`|仅限链接后程序：所有差异处都是同类型的 ARM64 B 或 BL，相对位移变化但仍指向同名且地址唯一的已跟踪函数入口。记录函数内偏移、两边的指令地址和有符号位移。|
 |`other_changes`|其他字节变化，包括长度变化、无法解析或目标不一致的跳转。不自动归因为另一函数被处理。|
 |`missing_plain` / `missing_only`|在对应构建中没有定位到的候选符号。没有计入相同数量。|
+
+### 只接受非目标函数字节完全一致的静态库
+
+```sh
+./Aurora.command --audit PeerAudit --strict-peers
+./Aurora.command --review PeerAudit --strict-peers
+```
+
+`--strict-peers` 从两份静态库中读取对象，独立解析 Mach-O 符号表，要求所有 IR 定义都能唯一定位，并逐字节比较每个非目标定义的文本区间。发现缺失、别名、未跟踪的文本符号或字节差异，审计立即失败，不编译或运行客户端，也不发布目录。默认模式仍允许报告无法定位的符号。可运行 `python3 Engine/verify-peers.py` 检查两种行为。
+
+- 新建严格报告会保存这项要求，普通 `--review` 也会重查。对已有第 2 版报告追加该开关只做只读检查，不重写原报告。通过时输出 `peer_check.verified`，表示核对的非目标定义数，不含目标本身。旧版缺少完整证据时需重建。
+- 多文件库的 `--review --strict-peers` 采用已有的 `--scope` 检查；计数只含选中成员的非目标定义，其他成员按完整对象核对。
+- 这是静态库文本区间检查，可能含填充；不承诺链接后地址相同，也不证明语义等价。目标机器码是否变化仍看 `comparison.archive.target_equal`。
+- 若请求未产生变化，构建报 `unchanged function`；LLVM 函数校验失败则报 `invalid function after processing`。两者都不会发布结果。
 
 ### 链接后其他函数也有差异，如何核对？
 

@@ -98,7 +98,7 @@ for name in mask floats wide mixedWide scalable odd pointers volatileLoad; do
         echo "unexpected success: $name" >&2; exit 1
     fi
     case "$name" in
-        mask|floats) grep -q "unchanged or invalid function: $name" "$tmp/reject.err";;
+        mask|floats) grep -q "unchanged function: $name" "$tmp/reject.err";;
         volatileLoad) grep -q 'local: volatile' "$tmp/reject.err";;
         *) grep -q 'unsupported-vector' "$tmp/reject.err";;
     esac
