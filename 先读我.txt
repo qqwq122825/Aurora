@@ -1,4 +1,4 @@
-AURORA   /   Swift + LLVM 21   ·   0.16.0
+AURORA   /   Swift + LLVM 21   ·   0.17.0
 适用于 macOS 的源码预览，独立实现，不是 Hikari 的完整移植版。
 
 01  只处理一个函数（推荐）
@@ -9,7 +9,7 @@ Plain/ 和 Only/ 分别保存静态库、链接后的独立客户端和目标函
 检查同一优化输入的已定义函数集合，仅允许指定函数的 IR 函数体发生变化。
 表中比较的是机器指令，不是反编译器可读性评分，也不是加密强度。自选函数对照见第 15 节。
 
-自己的 Swift 模块：先列出候选符号，选取单个完整 IR 名称，保留单引号：
+自己的 Swift 模块（也可按第 17 节直接使用可读签名）：先列出候选符号，选取单个完整 IR 名称，保留单引号：
   ./Engine/swift-module macosx AuroraScene Scan Sources/AuroraScene --explain
   ./Engine/swift-module macosx AuroraScene Built Sources/AuroraScene --only '$s11AuroraScene12PreviewCurveV5levelys5UInt8Vs6UInt16VF'
   ./Engine/xcframework AuroraScene AuroraSceneKit Sources/AuroraScene --only '$s11AuroraScene12PreviewCurveV5levelys5UInt8Vs6UInt16VF'
@@ -47,7 +47,7 @@ Objective-C 单个方法（保留完整的 + 或 -、类名、方括号和冒号
   ./Engine/clang-module macosx ByMethod Engine/Tests/Sensor.m --rules Engine/Tests/Sensor.rules --ir
 第二条只处理 +[Sensor level:]，不改 +[Sensor offset:]。规则行直接写 sub +[Sensor level:]，
 不加引号。支持 Apple LLVM 内部方法名前的汇编标志字节；不接受只写 offset: 或模糊名称。
-如果可打印名称同时匹配两个定义，拒绝选择。普通 C++ 函数仍使用精确的 IR 符号名。
+如果可打印名称同时匹配两个定义，拒绝选择。普通 C++ 函数可用精确的 IR 符号名，或第 17 节的完整签名。
 已有带标记的 IR 可用 Engine/aurora 输入.ll 输出.ll --annotations。
 参考：https://github.com/HikariObfuscator/Hikari/wiki/Functions-Annotations
 这是部分标记兼容，不是完整 Hikari 实现。
@@ -263,7 +263,7 @@ Swift 必须额外给 --module 模块名；--only 使用完整 IR 符号，实�
 客户端未实际链接目标符号、两次运行的标准输出字节不一致、任一次退出非零或超过 60 秒都不会发布结果。
 命令会在本机执行，未提供沙箱；只使用可信输入。已有目录不覆盖。REPORT.md 是摘要，summary.json 记录
 IR、提取成员和目标指令的 SHA-256，commands.txt 包含命令和工具输出摘要。检查原始输出用 Plain/Only 下的 stdout.bin。
-符号区间可能包含填充，地址变化不一定是逻辑变化。不能仅用指令数判断可读性，也不能将未执行的静态检查当成功能验证。
+只统计 __text 内的符号，不把相邻 __stubs 区段算入末尾函数。符号区间可能包含填充，地址变化不一定是逻辑变化。不能仅用指令数判断可读性，也不能将未执行的静态检查当成功能验证。
 
 16. 逐函数选择运算（sub_ops）
   ./Aurora.command --sub
@@ -278,3 +278,16 @@ IR、提取成员和目标指令的 SHA-256，commands.txt 包含命令和工具
 AURORA_FUNCTION(sub) AURORA_FUNCTION(sub_ops=mul+xor)。显式选择忽略正向源码设置，但仍遵守 nosub。
 候选在改写前一次收集，不会再次处理本轮生成的指令。过滤器没有命中、没有搭配 sub、标记冲突或格式非法时，不发布结果。
 普通乘法按整数位宽或每个 SIMD 元素的位宽处理。带 nsw/nuw、or disjoint、浮点乘法、检查溢出或饱和运算不作为替换对象。
+
+17. 按签名选择单个重载
+  ./Aurora.command --signatures
+  ./Engine/clang-module macosx CppScan Engine/Tests/Overloads.cpp --explain
+  ./Engine/clang-module macosx CppOne Engine/Tests/Overloads.cpp --signature 'Meter::scale(unsigned int, unsigned int)' -enable-subobf --ir
+  ./Engine/swift-module macosx Meter SwiftScan Engine/Tests/Overloads.swift --explain
+  ./Aurora.command --audit SwiftCheck --module Meter --source Engine/Tests/Overloads.swift --signature 'Meter.scale(_: Swift.UInt64, by: Swift.UInt64) -> Swift.UInt64' --passes sub --sub-ops mul --run-client Engine/Tests/OverloadClient.swift
+
+从 --explain 复制 signature= 后的整段，包括空格和类型，不要复制等号。--signature 与 --only、--rules、--caller 互斥。
+支持驱动、--audit 和 Swift XCFramework。Xcode 自定义 C++ 规则可设 AURORA_MODE=signature，AURORA_FUNCTION 填完整签名。
+它不是源码解析器，仅匹配当前优化后 IR 中能显示签名的 Swift 和 C++ 定义。普通 C、Objective-C 和无法识别的名称仍用 --only。
+若多个定义显示相同签名，即使其中一个不支持当前步骤或被否定标记禁用，也拒绝选择。请改用精确 IR 名称。
+--signature 不创建包装函数，不改变自动模式或规则文件的语法。更新 Aurora 后重新生成自己缓存的 AURORA_PLUGIN。

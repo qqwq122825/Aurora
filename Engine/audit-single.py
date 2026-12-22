@@ -35,7 +35,9 @@ def options():
                                 description='Compare one numeric function, or run the bundled Swift demo.')
     p.add_argument('out', type=Path, metavar='NEW_DIRECTORY')
     p.add_argument('--source', type=Path, help='C-family file or Swift file/directory')
-    p.add_argument('--only', metavar='SYMBOL', help='exact IR name or printable Objective-C method')
+    target = p.add_mutually_exclusive_group()
+    target.add_argument('--signature', metavar='TEXT', help='exact Swift or C++ signature from --explain')
+    target.add_argument('--only', metavar='SYMBOL', help='exact IR name or printable Objective-C method')
     p.add_argument('--module', help='required module name for Swift')
     p.add_argument('--passes', help='comma-separated subset of sub,split,fla,ssa')
     p.add_argument('--sub-ops', help='plus-separated subset of add,sub,mul,and,or,xor')
@@ -55,8 +57,9 @@ def options():
         args.module = 'AuroraScene'
         args.only = DEMO
         args.run_client = ROOT/'Sources/AuroraCheck/Client.swift'
-    if not args.source or not args.only or not args.only.isprintable():
-        p.error('custom audits require --source and one exact --only name')
+    selector = args.only or args.signature
+    if not args.source or not selector or not selector.isprintable():
+        p.error('custom audits require --source and one exact --only or --signature')
     args.source = args.source.resolve()
     args.swift = args.source.is_dir() or args.source.suffix == '.swift'
     if not args.source.is_dir() and not args.source.is_file():
@@ -111,11 +114,20 @@ def machine(file, prefix, run, symbol, peers):
         if name == symbol:
             require(name not in addresses, 'ambiguous text symbol: ' + name)
         addresses[name] = int(address, 16)
-    assembly = run(TOOLS/'llvm-objdump', '-d', file)
+    # nm may not have a text symbol between the final function and
+    # __stubs. Never infer the __text end from the last instruction of
+    # the entire image. Require one known section and validated bounds.
+    assembly = run(TOOLS/'llvm-objdump', '-h', '-d', '--section=__text', file)
+    sections = re.findall(r'(?m)^\s*\d+\s+__text\s+([0-9a-f]+)\s+([0-9a-f]+)\s+TEXT\s*$', assembly)
+    require(len(sections) == 1, 'expected one __text section')
+    size, start = (int(n, 16) for n in sections[0])
+    end = start + size
+    addresses = {n: a for n, a in addresses.items() if start <= a < end}
     words = {int(a, 16): (word, op, tail) for a, word, op, tail in re.findall(
         r'(?m)^[ \t]*([a-f0-9]+):[ \t]+([a-f0-9]{8})[ \t]+([\w.]+)([^\n]*)', assembly)}
     require(symbol in addresses and words, 'missing text symbol or disassembly: ' + symbol)
-    ends = sorted(set(addresses.values()) | {max(words) + 4})
+    require(start <= min(words) and max(words) < end, 'disassembly outside __text')
+    ends = sorted(set(addresses.values()) | {end})
     ranges = dict(zip(ends, ends[1:]))
 
     def indices(name):
@@ -148,7 +160,8 @@ def machine(file, prefix, run, symbol, peers):
         items = indices(name)
         if items:
             nearby[name] = digest(items)
-    return dict(instructions=len(target), bytes=4*len(target), branches=branches,
+    return dict(text_start=start, text_end=end, symbol_start=target[0], symbol_end=ranges[target[0]],
+                instructions=len(target), bytes=4*len(target), branches=branches,
                 conditional=conditions, backward=backward, indirect=indirect,
                 sha256=digest(target), nearby=nearby)
 
@@ -165,16 +178,33 @@ def build_ir(args, build, sdk, run):
         env['AURORA_SUB_OPS'] = args.sub_ops
     if args.split_num:
         env['AURORA_SPLIT_NUM'] = str(args.split_num)
+    selection = ('--only', args.only)
+    if args.signature:
+        selection = ('--signature', args.signature)
+        # Use one build of the pass for transformation and independent
+        # --explain verification on the identical, unmodified input IR.
+        plugin = build.parent/'Audit.bundle'
+        run(HERE/'aurora', '--build', plugin)
+        env['AURORA_PLUGIN'] = str(plugin)
     if args.swift:
         log = run(HERE/'swift-module', 'macosx', args.module, build, args.source,
-                  '--only', args.only, settings=env)
+                  *selection, settings=env)
     else:
         build.mkdir()
         compiler, dialect = clang_source(args.source)
         run(TOOLS/compiler, dialect, '-target', TARGET, '-isysroot', sdk, '-O2',
             '-I', HERE, '-emit-llvm', '-S', args.source, '-o', build/'Scene.ll')
         log = run(HERE/'aurora', build/'Scene.ll', build/'Result.ll',
-                  '--only', args.only, settings=env)
+                  *selection, settings=env)
+    if args.signature:
+        listing = run(HERE/'aurora', '--explain', build/'Scene.ll',
+                      settings={'AURORA_PLUGIN': str(plugin)})
+        plugin.unlink()
+        (build/'Functions.txt').write_text(listing)
+        matches = [line.split('\t', 1)[0] for line in listing.splitlines()
+                   if line.endswith('\tsignature=' + args.signature)]
+        require(len(matches) == 1, 'cannot confirm a unique signature')
+        args.only = matches[0]
     require(log.count('source=only') == 1 and 'wrap=0' in log, 'unexpected selectors')
     run(TOOLS/'opt', '-S', '-passes=verify', build/'Scene.ll', '-o', build/'Normal.ll')
     before = definitions(build/'Normal.ll')
@@ -230,7 +260,7 @@ def audit(args, out):
     require(llvm.startswith('21.'), 'LLVM 21 required')
     build = out/'Build'
     before, after, stats = build_ir(args, build, sdk, run)
-    report = dict(schema=1, demo=args.demo, symbol=args.only, defined=len(before), changed=[args.only], stats=stats,
+    report = dict(schema=1, demo=args.demo, symbol=args.only, signature=args.signature, defined=len(before), changed=[args.only], stats=stats,
                   target=TARGET, module=args.module, passes=args.passes, sub_ops=args.sub_ops, split_num=args.split_num,
                   ir_sha256={label: sha(defs[args.only].encode()) for label, defs in
                              [('Plain', before), ('Only', after)]},
@@ -299,10 +329,10 @@ def render(out, report):
     plain, only = report['builds'].values()
     comparison = report['comparison']
     heading = '相同' if comparison['archive']['target_equal'] else '不同'
-    md = ['# Aurora 0.16.0 · 单函数静态对照', '',
+    md = ['# Aurora 0.17.0 · 单函数静态对照', '',
           f'**静态库中目标符号的指令字节{heading}。** 统一使用同一份优化后的 IR 和同一后端。',
           f'共 {report["defined"]} 个原始函数定义，只有指定函数的 IR 发生变化，未增删函数。', '',
-          '~~~text', report['symbol'], report['stats'].strip(), '~~~', '',
+          '~~~text', *([report['signature']] if report['signature'] else []), report['symbol'], report['stats'].strip(), '~~~', '',
           '## ARM64 指令', '',
           '|文件|构建|指令|字节|直接跳转|其中条件跳转|向低地址跳转|间接跳转|',
           '|---|---|---:|---:|---:|---:|---:|---:|']
@@ -313,7 +343,7 @@ def render(out, report):
             m = info[layer]
             md.append('|%s|%s|%d|%d|%d|%d|%d|%d|' % (title, kind, m['instructions'], m['bytes'],
                       m['branches'], m['conditional'], m['backward'], m['indirect']))
-    md += ['', '## 对照与限制', '']
+    md += ['', '## 对照与限制', '', '- 以 __text 的末地址为上限，不计入相邻的链接器桩。']
     for layer, delta in comparison.items():
         n = len(report[layer+'_unchanged'])
         status = '相同' if delta['target_equal'] else '不同'

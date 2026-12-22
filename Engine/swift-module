@@ -4,7 +4,7 @@ set -euo pipefail
 export TOOLCHAINS=com.apple.dt.toolchain.XcodeDefault
 root=$(cd "$(dirname "$0")" && pwd -P)
 if [[ $# -lt 4 ]]; then
-    echo 'usage: Engine/swift-module SDK MODULE NEW_DIRECTORY FILE_OR_SOURCE_DIR [SYMBOL ... | --caller SYMBOL | --only SYMBOL | --rules FILE | --explain]' >&2
+    echo 'usage: Engine/swift-module SDK MODULE NEW_DIRECTORY FILE_OR_SOURCE_DIR [SYMBOL ... | --caller SYMBOL | --only SYMBOL | --signature TEXT | --rules FILE | --explain]' >&2
     exit 2
 fi
 sdk=$1; name=$2; out=$3; src=$4; shift 4

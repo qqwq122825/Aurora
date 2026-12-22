@@ -1,4 +1,4 @@
-// Aurora 0.16.0: bounded numeric pipelines and local integer arithmetic edits.
+// Aurora 0.17.0: bounded numeric pipelines and local integer arithmetic edits.
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -18,12 +18,18 @@
 #include "llvm/Transforms/Utils/LowerSwitch.h"
 #include "llvm/Transforms/Utils/PromoteMemToReg.h"
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
+#include <cxxabi.h>
 #include <iterator>
 #include <optional>
 #include <random>
 #include <string>
 using namespace llvm;
+
+// Host runtime only; the generated object does not link a demangler.
+// ABI: swiftlang/swift, stdlib/public/runtime/Demangle.cpp.
+extern "C" char *swift_demangle(const char *, size_t, char *, size_t *, uint32_t);
 
 namespace {
 // The contract is on the emitted ABI, not the source spelling of Optional or
@@ -565,6 +571,44 @@ Function *lookupTarget(Module &M, StringRef Name) {
   return Method ? Method : Exact;
 }
 
+// The query and selector must present the exact same spelling. Keep
+// --only separate: a raw symbol must never fall back to a signature.
+std::string displaySignature(StringRef Name) {
+  bool Swift = Name.starts_with("$s") || Name.starts_with("$S");
+  if ((!Swift && !Name.starts_with("_Z")) || Name.contains('\0') ||
+      Name.contains('\n') || Name.contains('\t') || Name.contains('\r'))
+    return {};
+  auto Raw = Name.str();
+  char *Decoded = Swift ? swift_demangle(Raw.c_str(), Raw.size(), nullptr, nullptr, 0)
+                        : abi::__cxa_demangle(Raw.c_str(), nullptr, nullptr, nullptr);
+  if (!Decoded)
+    return {};
+  std::string Text(Decoded);
+  std::free(Decoded);
+  if (Text == Raw || Text.find_first_of("\t\r\n") != std::string::npos)
+    return {};
+  return Text;
+}
+
+Function *lookupSignature(Module &M, StringRef Text) {
+  Function *Found = nullptr;
+  // Count *all* definitions, even those ineligible for the requested
+  // passes. A veto or a pass change must never disambiguate an overload.
+  if (!Text.empty())
+    for (auto &F : M) {
+      if (F.isDeclaration() || displaySignature(F.getName()) != Text)
+        continue;
+      if (Found) {
+        M.getContext().emitError("ambiguous signature; use --only with an IR symbol");
+        return nullptr;
+      }
+      Found = &F;
+    }
+  if (!Found)
+    M.getContext().emitError("no exact signature; copy signature= from --explain");
+  return Found;
+}
+
 // fw acts on direct calls in a selected caller, not on the definition of
 // the callee. Keep all names and edges explicit. Only module-defined,
 // nonrecursive numeric leaves are eligible; never forward an external API.
@@ -1061,6 +1105,9 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
           outs() << "\tsubOps=" << describeSubOps((Veto & 1) ? 0 : eligibleSubOps(F));
         if (Veto & 16)
           outs() << "\tveto=nofw";
+        if (Explain)
+          if (auto Text = displaySignature(F.getName()); !Text.empty())
+            outs() << "\tsignature=" << Text;
         outs() << "\n";
       }
       return PreservedAnalyses::all();
@@ -1073,7 +1120,15 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
     }
     SmallVector<Plan> Work;
     Function *Only = nullptr;
-    if (const char *Name = std::getenv("AURORA_ONLY")) {
+    if (const char *Text = std::getenv("AURORA_SIGNATURE")) {
+      if (std::getenv("AURORA_ONLY")) {
+        M.getContext().emitError("choose --only or --signature, not both");
+        return PreservedAnalyses::all();
+      }
+      Only = lookupSignature(M, Text);
+      if (!Only)
+        return PreservedAnalyses::all();
+    } else if (const char *Name = std::getenv("AURORA_ONLY")) {
       Only = lookupTarget(M, Name);
       if (!Only || Only->isDeclaration()) {
         M.getContext().emitError("--only requires one exact defined IR symbol");
@@ -1292,7 +1347,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
 };
 } // namespace
 extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
-  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.16.0", [](PassBuilder &P) {
+  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.17.0", [](PassBuilder &P) {
             // Do not change an ordinary compilation just because the plugin
             // was loaded. The driver opts in only for this compiler process.
             if (const auto *A = std::getenv("AURORA_CLANG_ANNOTATIONS");

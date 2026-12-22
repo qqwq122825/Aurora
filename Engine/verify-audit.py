@@ -2,6 +2,7 @@
 """End-to-end checks for --audit on trusted local source fixtures."""
 import hashlib
 import json
+import re
 from pathlib import Path
 import shlex
 import subprocess
@@ -74,6 +75,29 @@ def verify(tmp):
           '--run-client', TESTS/'NumericClient.swift', expected='int64Edges=49 mismatch=0')
     check(tmp/'Cxx', TESTS/'Pair.cpp', '_ZN10AuroraTest3mixEjj', 2, '--passes', 'sub')
     check(tmp/'ObjC', TESTS/'Sensor.m', '+[Sensor level:]', 4, '--passes', 'sub')
+    # This overload is the last function before the linker's __stubs.
+    # Independently bound the measured range with Apple's load commands.
+    dst = tmp/'Swift label'
+    sig = 'Meter.scale(_: Swift.UInt32, plus: Swift.UInt32) -> Swift.UInt32'
+    info = invoke(dst, '--source', TESTS/'Overloads.swift', '--module', 'Meter',
+                  '--signature', sig, '--passes', 'sub', '--sub-ops', 'add',
+                  '--run-client', TESTS/'OverloadClient.swift')
+    sym = '$s5Meter5scale_4pluss6UInt32VAE_AEtF'
+    require(info['signature'] == sig and info['changed'] == [sym] and info['defined'] == 3,
+            'wrong overload for plus label')
+    for mode in ('Plain', 'Only'):
+        image = dst/mode/'Client'
+        meta = subprocess.check_output(['xcrun', 'otool', '-l', image], text=True)
+        section = re.search(r'sectname __text\s+segname __TEXT\s+addr (0x\w+)\s+size (0x\w+)', meta)
+        require(section and 'sectname __stubs' in meta, 'missing section boundary fixture')
+        end = int(section[1], 16) + int(section[2], 16)
+        result = info['builds'][mode]['executable']
+        require(result['symbol_end'] == end == result['text_end'], 'last symbol crosses __text')
+        require(result['symbol_start'] + result['bytes'] == end, 'incorrect instruction count')
+        require('inputs=65536 mismatch=0' in info['builds'][mode]['stdout'], 'wrong client result')
+        lines = (dst/mode/'linked.target.asm').read_text().splitlines()
+        require(int(lines[-1].split(':')[0], 16) + 4 == end, 'linker stub counted as source code')
+    print('checked:', sym, 'signature + __text end verified with otool')
     rejected = tmp/'rejected'
     for args, error in [
         ([*selected, '--only', 'other'], 'only once'),
@@ -92,7 +116,7 @@ def verify(tmp):
                         'puts(strstr(argv[0], "/Plain/") ? "ok" : "ok "); return 0; }\n')
     invoke(rejected, *selected, '--run-client', mismatch, error='client stdout differs')
     require(not list(tmp.glob('.audit.*')), 'temporary directory leaked')
-    print('audit: PASS source=4 linked=2 static=2 rejected=6 exactStdout=ok noPartialOutput=ok')
+    print('audit: PASS source=5 linked=3 static=2 rejected=6 exactStdout=ok noPartialOutput=ok')
 
 
 if __name__ == '__main__':

@@ -1,4 +1,4 @@
 // Loaded only by the sample's Release configuration.
 AURORA_MODE = only
 AURORA_FUNCTION = marked_curve
-// Other choices: plain, annotations, caller, rules (AURORA_RULES in target settings).
+// Other choices: plain, annotations, signature, caller, rules (AURORA_RULES in target settings).

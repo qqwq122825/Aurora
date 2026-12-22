@@ -10,14 +10,14 @@ fi
 build() {
     # llvm-config provides a space-separated compiler/linker flag list.
     xcrun clang++ $("$cfg" --cxxflags) -std=c++17 -O2 -bundle "$root/Aurora.cpp" \
-        $("$cfg" --ldflags --libs core passes scalaropts --system-libs) -o "$1"
+        $("$cfg" --ldflags --libs core passes scalaropts --system-libs) -L"$(xcrun --sdk macosx --show-sdk-path)/usr/lib/swift" -lswiftCore -o "$1"
 }
 if [[ $# -eq 2 && $1 == --build ]]; then
     [[ ! -e $2 && ! -L $2 ]] || exit 3
     build "$2"
     exit
 fi
-unset AURORA_CALLER AURORA_ONLY AURORA_QUERY AURORA_SYMBOLS AURORA_RULES_FILE AURORA_ANNOTATIONS AURORA_CLANG_ANNOTATIONS
+unset AURORA_SIGNATURE AURORA_CALLER AURORA_ONLY AURORA_QUERY AURORA_SYMBOLS AURORA_RULES_FILE AURORA_ANNOTATIONS AURORA_CLANG_ANNOTATIONS
 if [[ $# -eq 2 && ( $1 == --list || $1 == --explain ) ]]; then
     work=$(mktemp -d "${TMPDIR:-/tmp}/aurora.XXXXXXXX")
     trap 'rm -rf "$work"' EXIT
@@ -27,7 +27,7 @@ if [[ $# -eq 2 && ( $1 == --list || $1 == --explain ) ]]; then
     exit
 fi
 usage() {
-    echo 'usage: Engine/aurora INPUT.ll NEW.ll [-mllvm FLAG | -enable-STEP] [-sub_ops=OP+OP] [-split_num=1..10] [-fw_times=1..4] [-fw_prob=0..100] {SYMBOL [SYMBOL ...] | --rules FILE | --annotations | --caller SYMBOL | --only SYMBOL}' >&2; exit 2
+    echo 'usage: Engine/aurora INPUT.ll NEW.ll [-mllvm FLAG | -enable-STEP] [-sub_ops=OP+OP] [-split_num=1..10] [-fw_times=1..4] [-fw_prob=0..100] {SYMBOL [SYMBOL ...] | --rules FILE | --annotations | --caller SYMBOL | --only SYMBOL | --signature TEXT}' >&2; exit 2
 }
 [[ $# -ge 3 ]] || usage
 src=$1; dst=$2; shift 2
@@ -41,13 +41,16 @@ while [[ $# -gt 0 ]]; do
 done
 [[ $# -gt 0 ]] || usage
 case $1 in
-    --only) hikari_select only;;
+    --only|--signature) hikari_select only;;
     --caller) hikari_select caller;;
     *) hikari_select other;;
 esac
 if [[ $1 == --caller ]]; then
     [[ $# == 2 && -n ${2:-} && $2 != *$'\n'* ]] || usage
     export AURORA_CALLER="$2"
+elif [[ $1 == --signature ]]; then
+    [[ $# == 2 && -n ${2:-} && $2 != *$'\n'* ]] || usage
+    export AURORA_SIGNATURE="$2"
 elif [[ $1 == --only ]]; then
     [[ $# == 2 && -n ${2:-} && $2 != *$'\n'* ]] || { echo '--only needs exactly one symbol' >&2; exit 2; }
     export AURORA_ONLY="$2"

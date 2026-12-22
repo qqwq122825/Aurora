@@ -1,4 +1,4 @@
-# Aurora 0.16.0
+# Aurora 0.17.0
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -11,6 +11,7 @@ Aurora 是独立实现，兼容 [Hikari 的部分函数标记](https://github.co
 ```sh
 ./Aurora.command --version
 ./Aurora.command                     # 编译并运行 Swift 示例
+./Aurora.command --signatures       # Swift 和 C++ 重载、签名冲突及源码否定标记
 ./Aurora.command --simd              # Swift SIMD、C 向量与范围检查
 ./Aurora.command --sub               # 逐运算选择、乘法、SIMD 与整数边界回归
 ./Aurora.command --split             # 拆分次数、PHI、单函数和兼容参数回归
@@ -25,7 +26,7 @@ Aurora 是独立实现，兼容 [Hikari 的部分函数标记](https://github.co
 
 ## 核对自己的单个函数
 
-`--audit` 不带其他参数时仍运行内置 Swift 示例。指定 `--source` 与 `--only` 后，工具只编译所选源码、比较两份静态库；除非明确给出 `--run-client`，不会运行自定义模块或客户端。输出目录必须尚不存在。
+`--audit` 不带其他参数时仍运行内置 Swift 示例。指定 `--source` 与 `--only` 或 `--signature` 后，工具只编译所选源码、比较两份静态库；除非明确给出 `--run-client`，不会运行自定义模块或客户端。输出目录必须尚不存在。
 
 ```sh
 # 同一份优化后 IR，单独拆分 level。检查静态库，不运行客户端。
@@ -36,7 +37,7 @@ Aurora 是独立实现，兼容 [Hikari 的部分函数标记](https://github.co
 ./Aurora.command --audit LevelRun --source Engine/Tests/Partition.c \
   --only level --passes split --split-num 2 --run-client Engine/Tests/PartitionClient.c
 
-# Swift 必须指定模块名和完整 IR 名称。客户端须放在模块目录之外。
+# Swift 需要模块名；本例使用完整 IR 名称。客户端须放在模块目录之外。
 ./Aurora.command --audit SwiftAudit --source Engine/Tests/Metrics.swift --module Palette \
   --only '$s7Palette8fitWidthys5Int32VAD_ADtF' --passes split --split-num 3 \
   --run-client Engine/Tests/NumericClient.swift
@@ -44,7 +45,7 @@ Aurora 是独立实现，兼容 [Hikari 的部分函数标记](https://github.co
 
 只使用可信源码和客户端。运行环境为本机 macOS ARM64，**不在沙箱里运行**。`--run-client` 需要独立的测试源码，不接受预编译程序。自行编写的客户端应在结果不符时返回非零，不要向标准输出打印时间、随机数或地址。
 
-打开 `REPORT.md` 查看结论，或读取 `summary.json`。先看 `changed` 是否只有所选函数，再看 `comparison.archive.target_equal`：为 true 表示提取的目标符号指令字节相同，即使 IR 变化也不能算机器码变化。`runtime=not-run` 不是运行验证通过。命令、IR、原始静态库、提取的归档成员和反汇编都保留在输出目录中。报告包含本机路径与客户端输出，分享前请检查内容。
+打开 `REPORT.md` 查看结论，或读取 `summary.json`。先看 `changed` 是否只有所选函数，再看 `comparison.archive.target_equal`：为 true 表示提取的目标符号指令字节相同，即使 IR 变化也不能算机器码变化。`runtime=not-run` 不是运行验证通过。命令、IR、原始静态库、提取的归档成员和反汇编都保留在输出目录中。指令统计以 Mach-O 的 __text 区段末地址为上限，不包含相邻的链接器桩。报告包含本机路径与客户端输出，分享前请检查内容。
 
 可用 `python3 Engine/verify-audit.py` 复查 C、Swift、C++、Objective-C 和失败路径。
 
@@ -56,6 +57,30 @@ Debug 使用 Apple Clang；Release 只让 `Curve.c` 走 Aurora，默认只处理
 不安装插件、不改系统工具链。参见[接入说明和限制](Xcode/README.md)。
 
 ## 只选一个函数
+
+### 按完整签名选择 Swift 或 C++ 重载
+
+先用 **--explain** 查看优化后保留下来的函数，复制行尾 **signature=** 后的完整文本。Swift 样例有三个同名重载；下面只选 UInt64 版本。C++ 例子则只选 unsigned int 版本。
+
+~~~sh
+./Engine/swift-module macosx Meter SwiftScan Engine/Tests/Overloads.swift --explain
+./Engine/swift-module macosx Meter SwiftOne Engine/Tests/Overloads.swift \
+  -enable-subobf -sub_ops=mul --signature 'Meter.scale(_: Swift.UInt64, by: Swift.UInt64) -> Swift.UInt64'
+
+./Engine/clang-module macosx CppScan Engine/Tests/Overloads.cpp --explain
+./Engine/clang-module macosx CppOne Engine/Tests/Overloads.cpp --ir \
+  --signature 'Meter::scale(unsigned int, unsigned int)' -enable-subobf -sub_ops=mul
+
+./Aurora.command --audit CppAudit --source Engine/Tests/Overloads.cpp \
+  --signature 'Meter::scale(unsigned int, unsigned int)' --passes sub --sub-ops mul \
+  --run-client Engine/Tests/OverloadClient.cpp
+~~~
+
+签名匹配是 Aurora 的扩展，与 **--only** 二选一。它比较整个字符串，包括空格、类型、参数标签和模块名，不按前缀或通配符匹配。同名签名可能对应多个 ABI 入口；此时不自动选择第一个，请按下节改用原始符号。只统计当前模块内的定义，不会隐式选择其他模块、调用者或内联代码。签名显示依赖构建主机的工具链，跨版本请重新查询。
+
+C++ 查询只生成 Module.ll 和 Functions.txt，不生成目标文件。签名对照在 Build/Functions.txt 中保留选择依据，在 summary.json 中分别记录 signature、symbol 和 changed。源码否定标记仍然有效。Xcode 的 C++ 接入见[签名模式](Xcode/README.md)。
+
+### 按原始名称选择
 
 Swift 先用 `--explain` 列出支持的符号，再用 `--only` 指定完整 IR 名称。用单引号避免 shell 展开 `$`。
 
@@ -98,7 +123,7 @@ Aurora 的驱动识别 [Hikari 用法文档](https://github.com/HikariObfuscator
 | `-enable-cffobf` | fla | `--only` |
 | `-enable-funcwra` | fw | `--caller` |
 
-前三项可以组合，替代 `--only` 的默认步骤，不与 `AURORA_PASSES` 混用。最后一项需单独使用。未选择目标、重复开关、未知的 `-mllvm` 参数及全局启用请求都会被拒绝。
+前三项也可用完整签名代替 `--only`。前三项可以组合，替代 `--only` 的默认步骤，不与 `AURORA_PASSES` 混用。最后一项需单独使用。未选择目标、重复开关、未知的 `-mllvm` 参数及全局启用请求都会被拒绝。
 
 ```sh
 ./Engine/clang-module macosx OneLevel Engine/Tests/Partition.c --ir --only level \
@@ -156,7 +181,7 @@ fw,fw_times=1 neighbor
 ./Engine/clang-module macosx ByMethod Engine/Tests/Sensor.m --rules Engine/Tests/Sensor.rules --ir
 ```
 
-第一条只选择 `+[Sensor offset:]`。第二条读取[示例规则](Engine/Tests/Sensor.rules)，只选择 `+[Sensor level:]`。两种方式互斥。普通 C++ 函数使用完整 IR 名称。
+第一条只选择 `+[Sensor offset:]`。第二条读取[示例规则](Engine/Tests/Sensor.rules)，只选择 `+[Sensor level:]`。两种方式互斥。普通 C++ 函数也可用 `--signature`。
 
 源码中的否定标记对 `--only`、符号列表和 `--rules` 同样生效。例如 `nofla` 也会禁止 `ssa`，而 `nosub` 不影响其他步骤。如果任一显式规则冲突，整次构建失败，不输出部分结果。
 

@@ -69,6 +69,35 @@ def caller_consumer(src, tmp):
         pbx.write_text(original)
 
 
+def signature_consumer(src, tmp):
+    # Exercise the real build rule, with spaces and punctuation in the setting.
+    project = src / 'Xcode/AuroraSample.xcodeproj'
+    pbx = project / 'project.pbxproj'
+    original = pbx.read_text()
+    pbx.write_text(original.replace('*/Curve.c', '*/Overloads.cpp').replace('Pair.cpp', 'Overloads.cpp'))
+    products = tmp / 'Signature Products'
+    args = ['xcodebuild', '-project', project, '-target', 'AuroraSample',
+            '-sdk', 'macosx', '-configuration', 'Release', 'ARCHS=' + HOST,
+            'SYMROOT=' + str(products), 'OBJROOT=' + str(tmp / 'Signature Objects'),
+            'CODE_SIGNING_ALLOWED=NO', 'AURORA_MODE=signature', 'AURORA_PASSES=sub',
+            'AURORA_FUNCTION=Meter::scale(unsigned int, unsigned int)']
+    if os.environ.get('LLVM_ROOT'):
+        args.append('LLVM_ROOT=' + os.environ['LLVM_ROOT'])
+    try:
+        log = command(*args, 'build')
+        events = [s for s in log.splitlines() if s.startswith('Aurora ') and ' source=' in s]
+        require(len(events) == 1 and events[0].startswith('Aurora _ZN5Meter5scaleEjj ') and
+                events[0].endswith('source=only'), str(events))
+        exe = tmp / 'cpp-overloads'
+        command('xcrun', '--sdk', 'macosx', 'clang++', '-std=c++17', '-target', HOST + '-apple-macosx13.0',
+                src / 'Engine/Tests/OverloadClient.cpp', products / 'Release/libAuroraSample.a', '-o', exe)
+        result = command(exe).strip()
+        require(result == 'C++ overloads inputs=65536 mismatch=0', result)
+        print('xcode: signature ' + result)
+    finally:
+        pbx.write_text(original)
+
+
 def legacy_consumer(src, tmp):
     # Redirect the rule only in the isolated copy, not in the sample on disk.
     project = src / 'Xcode/AuroraSample.xcodeproj'
@@ -208,6 +237,7 @@ def check(tmp):
         restored = build('only', expect=('marked_curve',))
         require(restored == single, 'switching back failed to reproduce the original objects')
         print('xcode: ruleDependency=ok otherMembers=2/2 restored=3/3')
+    signature_consumer(src, tmp)
     caller_consumer(src, tmp)
     legacy_consumer(src, tmp)
     print('xcode: PASS macosx=run simulator=' + ('run' if udid else 'link') + ' iphoneos=link')

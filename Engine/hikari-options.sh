@@ -33,7 +33,7 @@ hikari_select() {
         return 0
     fi
     [[ $1 == only && ,$hikari_steps, != *,fw,* ]] || {
-        echo 'Specify --only SYMBOL for numeric steps or --caller SYMBOL for -enable-funcwra.' >&2
+        echo 'Specify --only SYMBOL or --signature TEXT for numeric steps or --caller SYMBOL for -enable-funcwra.' >&2
         exit 2
     }
     export AURORA_PASSES=$hikari_steps

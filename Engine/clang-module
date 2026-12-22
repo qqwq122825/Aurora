@@ -4,13 +4,13 @@ set -euo pipefail
 export TOOLCHAINS=com.apple.dt.toolchain.XcodeDefault
 root=$(cd "$(dirname "$0")" && pwd -P)
 usage() {
-    echo 'usage: Engine/clang-module SDK NEW_DIRECTORY FILE.{c,cc,cpp,cxx,m,mm} [--caller SYMBOL | --only SYMBOL | --rules FILE | --plain] [--hikari-methods STEPS] [-mllvm FLAG | -enable-STEP] [-sub_ops=OP+OP] [-split_num=1..10] [-fw_times=1..4] [-fw_prob=0..100] [--ir] [--target ARCH MIN_OS]' >&2
+    echo 'usage: Engine/clang-module SDK NEW_DIRECTORY FILE.{c,cc,cpp,cxx,m,mm} [--caller SYMBOL | --only SYMBOL | --signature TEXT | --explain | --rules FILE | --plain] [--hikari-methods STEPS] [-mllvm FLAG | -enable-STEP] [-sub_ops=OP+OP] [-split_num=1..10] [-fw_times=1..4] [-fw_prob=0..100] [--ir] [--target ARCH MIN_OS]' >&2
     exit 2
 }
 [[ $# -ge 3 ]] || usage
 sdk=$1; out=$2; src=$3; shift 3
 ir=no; selection=annotation; arch=; minOS=; legacy=
-unset AURORA_CALLER AURORA_ONLY AURORA_SYMBOLS AURORA_RULES_FILE
+unset AURORA_SIGNATURE AURORA_CALLER AURORA_ONLY AURORA_SYMBOLS AURORA_RULES_FILE
 source "$root/hikari-options.sh"
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -36,6 +36,12 @@ while [[ $# -gt 0 ]]; do
         --caller)
             [[ $selection == annotation && -n ${2:-} && $2 != *$'\n'* ]] || usage
             export AURORA_CALLER=$2; selection=caller; shift 2;;
+        --explain)
+            [[ $selection == annotation ]] || usage
+            selection=explain; shift;;
+        --signature)
+            [[ $selection == annotation && -n ${2:-} && $2 != *$'\n'* ]] || usage
+            export AURORA_SIGNATURE=$2; selection=only; shift 2;;
         --only)
             [[ $selection == annotation && -n ${2:-} && $2 != *$'\n'* ]] || usage
             export AURORA_ONLY=$2; selection=only; shift 2;;
@@ -43,6 +49,9 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 hikari_select "$selection"
+if [[ $selection == explain ]]; then
+    [[ $ir == no && -z $legacy && -z ${AURORA_SUB_OPS+x} && -z ${AURORA_SPLIT_NUM+x} && -z ${AURORA_FW_PROB+x} && -z ${AURORA_FW_TIMES+x} ]] || usage
+fi
 [[ -n $out && -f $src ]] || usage
 [[ $out == /* ]] || out="$PWD/$out"
 [[ $src == /* ]] || src="$PWD/$src"
@@ -91,6 +100,14 @@ if [[ -z $plugin ]]; then
     "$root/aurora" --build "$plugin"
 fi
 unset AURORA_QUERY AURORA_CLANG_ANNOTATIONS AURORA_ANNOTATIONS
+if [[ $selection == explain ]]; then
+    "$compiler" "${flags[@]}" "$dialect" -I "$root" -S -emit-llvm "$src" -o "$work/Module.ll"
+    AURORA_PLUGIN="$plugin" "$root/aurora" --explain "$work/Module.ll" > "$work/Functions.txt"
+    cat "$work/Functions.txt"
+    mkdir "$out"
+    mv "$work/Module.ll" "$work/Functions.txt" "$out/"
+    exit 0
+fi
 emit=(-c -o "$work/Module.o")
 if [[ $ir == yes ]]; then emit=(-S -emit-llvm -o "$work/Module.ll"); fi
 if ! AURORA_CLANG_ANNOTATIONS=1 "$compiler" "${flags[@]}" "$dialect" -I "$root" \

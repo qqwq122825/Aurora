@@ -4,7 +4,7 @@ set -euo pipefail
 export TOOLCHAINS=com.apple.dt.toolchain.XcodeDefault
 root=$(cd "$(dirname "$0")" && pwd -P)
 if [[ $# -lt 4 ]]; then
-    echo 'usage: Engine/xcframework MODULE NEW_DIRECTORY FILE_OR_SOURCE_DIR {SYMBOL ... | --only SYMBOL | --rules FILE}' >&2
+    echo 'usage: Engine/xcframework MODULE NEW_DIRECTORY FILE_OR_SOURCE_DIR {SYMBOL ... | --only SYMBOL | --signature TEXT | --rules FILE}' >&2
     exit 2
 fi
 name=$1; out=$2; src=$3; shift 3
@@ -37,7 +37,7 @@ for sdk in macosx iphonesimulator iphoneos; do
 <key>CFBundleIdentifier</key><string>local.aurora.${name//_/-}</string>
 <key>CFBundleName</key><string>$name</string>
 <key>CFBundlePackageType</key><string>FMWK</string>
-<key>CFBundleShortVersionString</key><string>0.16.0</string>
+<key>CFBundleShortVersionString</key><string>0.17.0</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>CFBundleSupportedPlatforms</key><array><string>$platform</string></array>
 <key>MinimumOSVersion</key><string>$min</string>
