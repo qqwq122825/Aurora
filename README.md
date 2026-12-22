@@ -1,4 +1,4 @@
-# Aurora 0.35.1
+# Aurora 0.35.2
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -486,15 +486,21 @@ fw,fw_times=1 neighbor
 
 ### 迁移前检查方法和禁用标记
 
-`--explain` 可与 `--hikari-methods` 同用。下面的[测试源文件](Engine/Tests/Exclusions.m)有三个类方法；只有 `+[Gauge read:]` 留下了有效的正向步骤。
+`--before-inline` 和 `--explain` 均可与 `--hikari-methods` 同用。下面的[测试源文件](Engine/Tests/Exclusions.m)有三个类方法；只有 `+[Gauge read:]` 留下了有效的正向步骤。
 
 ```sh
 markers=sub,nosub,split,nosplit,nofla,nofw,nobcf,nofco,noindibr,nostrenc
+./Engine/clang-module macosx GaugeEarly Engine/Tests/Exclusions.m \
+  --hikari-methods "$markers" --before-inline
 ./Engine/clang-module macosx GaugeScan Engine/Tests/Exclusions.m \
   --hikari-methods "$markers" --explain
 ```
 
-输出目录只有 `Functions.txt` 和 `Module.ll`。查询在副本上排除已验证的编译标记，保留普通函数调用。没有名称冲突时，Objective-C 第一列可以直接作为 `--only` 的值，不含 Apple IR 的内部前缀。以下字段按需出现：
+两次查询都只写入 `Functions.txt` 和 `Module.ll`，不生成目标文件。先看 `--before-inline` 的前端 IR：`+[Gauge fixed:]` 应显示 `sourceSteps=none`、`excluded=nosub`。再用 `--explain` 对照优化后的结果。前者直接读取标记，后者只在副本上移除已识别的编译标记再检查函数，两者都保留普通函数调用。
+
+两次查询描述的是不同阶段。比如 [Veto.m](Engine/Tests/Veto.m) 的禁用标记在优化前可见，优化后消失；此时不能把后者的 `sourceSteps=sub` 当成允许编译的依据。前端生成 IR 之前就消失的语句不会显示。旧插件不提供新查询时会报 `unknown module pass 'aurora-before-inline'`，请重建插件或取消 `AURORA_PLUGIN`。
+
+没有名称冲突时，Objective-C 第一列可以直接作为 `--only` 的值，不含 Apple IR 的内部前缀。以下字段按需出现：
 
 | 字段 | 含义 |
 |---|---|

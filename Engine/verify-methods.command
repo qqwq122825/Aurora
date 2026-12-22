@@ -23,6 +23,16 @@ for sdk in macosx iphonesimulator iphoneos; do
         src="$dir/Legacy Methods.$ext"
         cp Tests/LegacyMethods.m "$src"
         echo "methods: $sdk .$ext"
+        ./clang-module "$sdk" "$dir/early" "$src" --hikari-methods "$reserve" \
+            --before-inline > "$dir/list" 2>"$dir/scan.log"
+        cmp "$dir/list" "$dir/early/Functions.txt"
+        grep -qx 'hikari-methods: calls=9 flags=6 mode=before-inline' "$dir/scan.log"
+        grep -F '+[LegacySensor original:]' "$dir/list" | grep -q 'sourceSteps=none[[:space:]]excluded=nosub$'
+        grep -F '+[LegacySensor offset:]' "$dir/list" | grep -q 'sourceSteps=sub,fw[[:space:]]excluded=nosplit$'
+        grep -F '+[LegacySensor business:]' "$dir/list" | grep -q 'alwaysInline=no$'
+        grep -q 'call .*@hikari_nofw(' "$dir/early/Module.ll"
+        grep -q 'call .*@hikari_other(' "$dir/early/Module.ll"
+        [[ ! -e "$dir/early/Module.o" ]]
         xcrun --sdk "$sdk" clang -target "$target" -O2 -c "$src" -o "$dir/stock.o"
         for mode in stock plain direct saved only rules; do
             extra=(-target "$target")
@@ -138,6 +148,18 @@ for ext in m mm; do
     { echo '#define USE_AURORA_MACROS'; cat "$fixture"; } >"$prefix-macro.$ext"
     ./clang-module macosx "$prefix" "$prefix.$ext" --hikari-methods "$all" --explain >"$prefix.txt"
     ./clang-module macosx "$prefix-macro" "$prefix-macro.$ext" --explain >"$prefix-macro.txt"
+    ./clang-module macosx "$prefix-early" "$prefix.$ext" --hikari-methods "$all" \
+        --before-inline >"$prefix-early.txt"
+    ./clang-module macosx "$prefix-early-macro" "$prefix-macro.$ext" \
+        --before-inline >"$prefix-early-macro.txt"
+    cmp "$prefix-early.txt" "$prefix-early-macro.txt"
+    grep -F '+[Gauge read:]' "$prefix-early.txt" | grep -q 'inactiveExclusions=nobcf,nofco,noindibr,nostrenc$'
+    early="$prefix-early/Module.ll"
+    "$llvm/bin/opt" -S -passes=verify "$early" -o "$prefix-early.before"
+    "$llvm/bin/opt" -S -load-pass-plugin="$AURORA_PLUGIN" \
+        -passes=verify,aurora-before-inline,verify "$early" -o "$prefix-early.after" >"$prefix-early.query"
+    cmp "$prefix-early.before" "$prefix-early.after"
+    cmp "$prefix-early.query" "$prefix-early.txt"
     cmp "$prefix.txt" "$prefix/Functions.txt"
     cmp "$prefix.txt" "$prefix-macro.txt"
     [[ ! -e "$prefix/Module.o" ]]
@@ -180,6 +202,7 @@ done
 for step in bcf fco indibr strenc; do
     echo "__attribute__((annotate(\"$step\"))) unsigned marked(unsigned x) { return x + 1u; }" >"$tmp/unsupported.c"
     ./clang-module macosx "$tmp/check-$step" "$tmp/unsupported.c" --explain | grep -q "unsupported=$step"
+    ./clang-module macosx "$tmp/early-$step" "$tmp/unsupported.c" --before-inline | grep -q "unsupported=$step"
     reject 'unsupported flag:' "$tmp/unsupported.c" --only marked
     reject 'use distinct' "$fixture" --hikari-methods "$step"
 done
@@ -194,6 +217,8 @@ for ext in m mm; do
     cp Tests/ArcMeter.m "$src"
     options=(--objc-arc --hikari-methods sub,nosplit)
     ./clang-module macosx "$tmp/arc-scan-$ext" "$src" "${options[@]}" --explain > "$tmp/arc.txt"
+    ./clang-module macosx "$tmp/arc-early-$ext" "$src" "${options[@]}" --before-inline >"$tmp/arc-early.txt"
+    grep -F -- '-[ArcMeter read:]' "$tmp/arc-early.txt" | grep -q 'sourceSteps=sub[[:space:]]excluded=nosplit$'
     cmp "$tmp/arc.txt" "$tmp/arc-scan-$ext/Functions.txt"
     grep -F 'sourceSteps=sub' "$tmp/arc.txt" | grep -Fq -- '-[ArcMeter read:]'
     for mode in stock plain only; do
@@ -234,6 +259,8 @@ for ext in m mm; do
     cp Tests/Veto.m "$src"
     ./clang-module macosx "$tmp/early-$ext" "$src" --before-inline >/dev/null
     ./clang-module macosx "$tmp/late-$ext" "$src" --explain >/dev/null
+    grep -F '+[Guarded count:]' "$tmp/early-$ext/Functions.txt" | grep -q 'sourceSteps=none[[:space:]]excluded=nosub$'
+    grep -F '+[Guarded count:]' "$tmp/late-$ext/Functions.txt" | grep -q 'sourceSteps=sub$'
     grep -q 'aurora:nosub' "$tmp/early-$ext/Module.ll"
     if grep -q 'aurora:nosub' "$tmp/late-$ext/Module.ll"; then exit 1; fi
     why='negative annotation changed during optimization'
@@ -253,3 +280,7 @@ test ! -e "$tmp/no"
 xcrun --sdk macosx clang -O2 Tests/VetoClient.c "$tmp/other-m/Module.o" -lobjc -o "$tmp/veto-client"
 "$tmp/veto-client" | grep -x 'veto inputs=65536 mismatch=0'
 echo 'veto: PASS languages=2 rejected=9 neighbor=ok noPartialOutput=ok'
+reject 'use distinct' Tests/LegacyMethods.m --before-inline --hikari-methods sub,sub
+reject 'standalone direct call' "$tmp/condition.m" --hikari-methods sub --before-inline
+reject 'usage:' Tests/LegacyMethods.m --hikari-methods sub --before-inline --only '+[LegacySensor level:]'
+echo 'early: PASS sdk=3 languages=2 ordinary=ok macro=ok arc=ok ir=unchanged rejected=3'

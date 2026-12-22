@@ -1,4 +1,4 @@
-AURORA   /   Swift + LLVM 21   ·   0.35.1
+AURORA   /   Swift + LLVM 21   ·   0.35.2
 适用于 macOS 的源码预览，独立实现，不是 Hikari 的完整移植版。
 
 01  只处理一个函数（推荐）
@@ -354,7 +354,9 @@ Swift 和已有 LLVM IR 只核对当前 IR。普通 C、Objective-C 和无法识
   ./Engine/clang-module macosx Auto Engine/Tests/BoundaryMarked.c --keep-boundary --ir
   ./Aurora.command --audit SingleCall --source Engine/Tests/Boundary.c --keep-boundary --only weighted --passes sub --run-client Engine/Tests/BoundaryClient.c
 
---before-inline 列出前端发出的定义和直接调用位置，不代表最终支持的变换；--explain 检查已优化的 IR。
+--before-inline 列出前端发出的定义、直接调用数和禁用标记；--explain 检查已优化的 IR。
+旧式 .m / .mm 文件现在可以给两个查询传入同一份 --hikari-methods 清单。查询不生成目标文件。
+若两个阶段的禁用项不同，请先检查源码；优化后列表不能替代编译时的禁用检查。
 --keep-boundary 默认关闭。在优化前只给一个定义设置 noinline；保留其他函数的正常优化和源码的否定标记。
 它必须在同一文件内有其他函数直接调用它，不能用于 always_inline。优化前后均检查；不会为无用定义创建调用。
 clang-module 支持 --only、--signature 或一个有效的自动目标；不可与 --caller、--rules 或 --plain 同用。

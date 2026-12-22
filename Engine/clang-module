@@ -64,7 +64,6 @@ if [[ -n ${AURORA_KEEP_BOUNDARY:-} ]]; then
     [[ $selection == only || $selection == annotation ]] || usage
 fi
 if [[ $selection == explain || $selection == before-inline ]]; then
-    [[ $selection == explain || -z $legacy ]] || usage
     [[ $ir == no && -z ${AURORA_SUB_OPS+x} && -z ${AURORA_SPLIT_NUM+x} && -z ${AURORA_FW_PROB+x} && -z ${AURORA_FW_TIMES+x} ]] || usage
 fi
 [[ -n $out && -f $src ]] || usage
@@ -112,7 +111,7 @@ llvm=${LLVM_ROOT:-/opt/homebrew/opt/llvm@21}
 [[ -x "$llvm/bin/llvm-config" && "$("$llvm/bin/llvm-config" --version)" == 21.* ]] || {
     echo 'LLVM_ROOT 必须指向 LLVM 21。' >&2; exit 2; }
 compiler="$llvm/bin/$tool"
-if [[ $selection == explain ]]; then
+if [[ $selection == explain || $selection == before-inline ]]; then
     # Keep stdout identical to Functions.txt when normalizing legacy input.
     prepare_methods "$compiler" >&2
 else

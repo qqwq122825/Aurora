@@ -1,4 +1,4 @@
-// Aurora 0.35.1: bounded numeric pipelines and local integer arithmetic edits.
+// Aurora 0.35.2: bounded numeric pipelines and local integer arithmetic edits.
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
@@ -1515,6 +1515,36 @@ void explainSource(const SourceFlags &Flags) {
     outs() << "\tunsupported=" << stepList(Flags.Unsupported, UnavailableSteps);
 }
 
+StringRef queryName(Function &F) {
+  StringRef Name = F.getName();
+  if (Name.starts_with("\1") && isMethodLabel(Name.drop_front()) &&
+      lookupTarget(*F.getParent(), Name.drop_front()) == &F)
+    return Name.drop_front();
+  return Name;
+}
+
+// This inventory must see even directives in branches optimized away later.
+// Read, but never consume, the marker intrinsics in the caller's module.
+struct BeforeInlinePass : PassInfoMixin<BeforeInlinePass> {
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+    SourceMap Profiles;
+    if (!readAnnotations(M, Profiles, AnnotationMode::Query))
+      return PreservedAnalyses::all();
+    for (auto &F : M) {
+      if (F.isDeclaration())
+        continue;
+      outs() << queryName(F) << "\tdirectCalls=" << directCallCount(F)
+             << "\talwaysInline=" << (F.hasFnAttribute(Attribute::AlwaysInline) ? "yes" : "no");
+      if (auto It = Profiles.find(&F); It != Profiles.end())
+        explainSource(It->second);
+      if (auto Text = displaySignature(F.getName()); !Text.empty())
+        outs() << "\tsignature=" << Text;
+      outs() << "\n";
+    }
+    return PreservedAnalyses::all();
+  }
+};
+
 struct AuroraPass : PassInfoMixin<AuroraPass> {
   explicit AuroraPass(bool Clang = false, std::shared_ptr<SelectionIdentity> State = {})
       : FromClang(Clang), State(State) {}
@@ -1522,6 +1552,8 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
   bool FromClang;
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &MA) {
     if (const char *Mode = std::getenv("AURORA_QUERY")) {
+      if (StringRef(Mode) == "before-inline")
+        return BeforeInlinePass().run(M, MA);
       bool Explain = StringRef(Mode) == "explain";
       // The compiler consumes selected method markers before classifying
       // numeric operations. Model this only on a copy for --explain; the
@@ -1542,23 +1574,12 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
       for (auto &F : Scan) {
         if (F.isDeclaration())
           continue;
-        if (StringRef(Mode) == "before-inline") {
-          outs() << F.getName() << "\tdirectCalls=" << directCallCount(F)
-                 << "\talwaysInline=" << (F.hasFnAttribute(Attribute::AlwaysInline) ? "yes" : "no");
-          if (auto Text = displaySignature(F.getName()); !Text.empty())
-            outs() << "\tsignature=" << Text;
-          outs() << "\n";
-          continue;
-        }
         SmallVector<CallInst *, 4> Sites;
         StringRef Why = rejection(F);
         bool CanSplit = !Why.empty() && localSplitRejection(F).empty();
         auto It = Profiles.find(&F);
         unsigned Veto = It == Profiles.end() ? 0 : It->second.Disable;
-        StringRef Name = F.getName();
-        if (Explain && Name.starts_with("\1") && isMethodLabel(Name.drop_front()) &&
-            lookupTarget(Scan, Name.drop_front()) == &F)
-          Name = Name.drop_front();
+        StringRef Name = Explain ? queryName(F) : F.getName();
         if (Why.empty())
           outs() << Name << "\tblocks=" << F.size()
                  << "\twrap=" << (canWrap(F) && !(Veto & 8) ? "yes" : "no");
@@ -1942,7 +1963,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
 };
 } // namespace
 extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
-  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.35.1", [](PassBuilder &P) {
+  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.35.2", [](PassBuilder &P) {
             // Do not change an ordinary compilation just because the plugin
             // was loaded. The driver opts in only for this compiler process.
             if (const auto *A = std::getenv("AURORA_CLANG_ANNOTATIONS");
@@ -1970,6 +1991,10 @@ extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
             P.registerPipelineParsingCallback(
                 [](StringRef Name, ModulePassManager &PM,
                    ArrayRef<PassBuilder::PipelineElement>) {
+                  if (Name == "aurora-before-inline") {
+                    PM.addPass(BeforeInlinePass());
+                    return true;
+                  }
                   if (Name != "aurora")
                     return false;
                   PM.addPass(AuroraPass());

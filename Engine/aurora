@@ -23,7 +23,10 @@ if [[ $# -eq 2 && ( $1 == --list || $1 == --explain || $1 == --before-inline ) ]
     trap 'rm -rf "$work"' EXIT
     plugin=${AURORA_PLUGIN:-}
     if [[ -z $plugin ]]; then plugin="$work/Aurora.bundle"; build "$plugin"; fi
-    AURORA_QUERY="${1#--}" "$llvm/bin/opt" -load-pass-plugin="$plugin" -passes='verify,aurora' -disable-output "$2"
+    # A cached plugin without source inventories must not silently omit vetoes.
+    pass=aurora
+    if [[ $1 == --before-inline ]]; then pass=aurora-before-inline; fi
+    AURORA_QUERY="${1#--}" "$llvm/bin/opt" -load-pass-plugin="$plugin" -passes="verify,$pass" -disable-output "$2"
     exit
 fi
 usage() {
