@@ -28,7 +28,7 @@ for sdk in macosx iphonesimulator iphoneos; do
     fw="$build/$name.framework"
     module="$fw/Modules/$name.swiftmodule"
     mkdir -p "$module"
-    xcrun libtool -static -o "$fw/$name" "$build/Scene.o"
+    xcrun libtool -static -D -o "$fw/$name" "$build/Scene.o"
     cp "$build/interface/$name.swiftinterface" "$module/$triple.swiftinterface"
     cat > "$fw/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -37,7 +37,7 @@ for sdk in macosx iphonesimulator iphoneos; do
 <key>CFBundleIdentifier</key><string>local.aurora.${name//_/-}</string>
 <key>CFBundleName</key><string>$name</string>
 <key>CFBundlePackageType</key><string>FMWK</string>
-<key>CFBundleShortVersionString</key><string>0.35.8</string>
+<key>CFBundleShortVersionString</key><string>0.35.9</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>CFBundleSupportedPlatforms</key><array><string>$platform</string></array>
 <key>MinimumOSVersion</key><string>$min</string>

@@ -1,4 +1,4 @@
-AURORA   /   Swift + LLVM 21   ·   0.35.8
+AURORA   /   Swift + LLVM 21   ·   0.35.9
 适用于 macOS 的源码预览，独立实现，不是 Hikari 的完整移植版。
 
 01  只处理一个函数（推荐）
@@ -12,6 +12,7 @@ AURORA   /   Swift + LLVM 21   ·   0.35.8
 链接后非目标函数有变化时，可加 --relocations 核对两份归档中的重定位位置。这不判定语义等价。
 也可执行 ./Aurora.command --audit 新目录。需要 Apple Silicon Mac、Python 3 和下述编译环境。
 Plain/ 和 Only/ 分别保存静态库、链接后的独立客户端和目标函数汇编。
+在源码目录执行 python3 Engine/verify-archives.py 可重建两次，分别检查两份对照库和三份 XCFramework 静态库是否可重复。
 检查同一优化输入的已定义函数集合，仅允许指定函数的 IR 函数体发生变化。
 表中比较的是机器指令，不是反编译器可读性评分，也不是加密强度。自选函数对照见第 15 节。
 

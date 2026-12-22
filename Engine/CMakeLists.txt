@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(Aurora VERSION 0.35.8 LANGUAGES C CXX)
+project(Aurora VERSION 0.35.9 LANGUAGES C CXX)
 include(CTest)
 
 if(CMAKE_CROSSCOMPILING OR NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin")

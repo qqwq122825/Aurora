@@ -414,7 +414,7 @@ def audit(args, out):
         else:
             run('xcrun', '--sdk', 'macosx', 'clang', '-target', TARGET, '-isysroot', sdk,
                 '-O2', '-Xclang', '-disable-llvm-passes', '-x', 'ir', '-c', ir, '-o', obj)
-        run('xcrun', 'libtool', '-static', '-o', archive, obj)
+        run('xcrun', 'libtool', '-static', '-D', '-o', archive, obj)
         extracted = run(TOOLS/'llvm-ar', 'p', archive, obj.name, binary=True)
         require(extracted == obj.read_bytes(), 'archive member mismatch')
         member = folder/'from-archive.o'
@@ -460,7 +460,7 @@ def render(out, report):
     plain, only = report['builds'].values()
     comparison = report['comparison']
     heading = '相同' if comparison['archive']['target_equal'] else '不同'
-    md = ['# Aurora 0.35.8 · 单函数静态对照', '',
+    md = ['# Aurora 0.35.9 · 单函数静态对照', '',
           f'**静态库中目标符号的指令字节{heading}。** 统一使用同一份优化后的 IR 和同一后端。',
           f'共 {report["defined"]} 个原始函数定义，只有指定函数的 IR 发生变化，未增删函数。', '',
           '~~~text', *([report['signature']] if report['signature'] else []), report['symbol'], report['stats'].strip(), '~~~', '',

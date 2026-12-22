@@ -1,4 +1,4 @@
-# Aurora 0.35.8
+# Aurora 0.35.9
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -111,6 +111,12 @@ ctest --test-dir .build/regression -V
 **旧报告**：第 1 版默认保留原输出。若具备文件偏移和完整文件，可用 `./Aurora.command --review 旧报告目录 --scope` 追加范围检查。旧版缺少整库摘要，只验证实际成员（`member-only`），覆盖范围也以当时记录的候选符号为准。只有指令序列的旧报告（`legacy-sequence`）不支持追加检查。
 
 内部一致性不是来源认证。此检查不验证代码签名、所有重定位、语义等价或人工阅读难度。请保留完整报告目录，不要只保留 `summary.json`。
+
+### 同一份输入重建两次，怎样核对静态库？
+
+在 Apple Silicon Mac 上运行 `python3 Engine/verify-archives.py`。它在两个不同目录分别执行 `--audit` 和 `--export`，比较两次构建中相同配置的完整文件：Plain 对 Plain、Only 对 Only，另有 XCFramework 内 macOS、iOS 模拟器和 iOS 设备各一份静态库。五份都逐字节一致才通过。它不会要求 Plain 和 Only 彼此相同。
+
+从 0.35.9 起，这两个入口使用 Apple `libtool -static -D`，避免将打包时间和本地用户信息写入归档头。对比时要固定 SDK、编译器、源码、配置及输入对象。不要用新版整库摘要直接判定旧版机器码是否变化：旧库的时间戳可能不同，应比较提取的成员。本测试不要求 ZIP、报告路径、客户端可执行文件或整个 XCFramework 目录可重复，也不衡量阅读难度。
 
 ## 核对自己的单个函数
 
