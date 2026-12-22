@@ -1,4 +1,4 @@
-# Aurora 0.23.0
+# Aurora 0.24.0
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -293,6 +293,27 @@ fw,fw_times=1 neighbor
 这里的标记清单是对文件中保留名称的声明，不是要应用到每个函数的步骤。
 去掉 `--only` 后按各方法的标记选择。仅当这些名字确实是编译指令时使用此选项；
 不能用它区分签名完全相同的外部业务函数。更多限制见[先读我第 11 节](先读我.txt)。
+
+### 迁移前检查方法和禁用标记
+
+`--explain` 可与 `--hikari-methods` 同用。下面的[测试源文件](Engine/Tests/Exclusions.m)有三个类方法；只有 `+[Gauge read:]` 留下了有效的正向步骤。
+
+```sh
+markers=sub,nosub,split,nosplit,nofla,nofw,nobcf,nofco,noindibr,nostrenc
+./Engine/clang-module macosx GaugeScan Engine/Tests/Exclusions.m \
+  --hikari-methods "$markers" --explain
+```
+
+输出目录只有 `Functions.txt` 和 `Module.ll`。查询在副本上排除已验证的编译标记，保留普通函数调用。没有名称冲突时，Objective-C 第一列可以直接作为 `--only` 的值，不含 Apple IR 的内部前缀。以下字段按需出现：
+
+| 字段 | 含义 |
+|---|---|
+| `sourceSteps` | 源码中受支持的正向标记扣除禁用项后的结果。不是构建成功承诺，仍需检查参数、函数类型和选择方式。 |
+| `excluded` | 显式禁用项，如 `nosplit`；否定优先，与书写顺序无关。 |
+| `inactiveExclusions` | `nobcf`、`nofco`、`noindibr`、`nostrenc`。对应步骤未实现，这些标记不会启用任何变换。 |
+| `unsupported` | 已知但未实现的正向函数注解。选中该定义时构建仍会失败。 |
+
+旧式方法清单只接受已实现的正向名称和以上禁用项。请勿把真实业务函数列入清单。未列出的同名调用不是标记。只有禁用项时，`--from-markers` 会拒绝构建，不自动换用默认步骤。
 
 ### 在旧式源文件中核对一个方法
 

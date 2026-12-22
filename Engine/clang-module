@@ -59,7 +59,8 @@ if [[ -n ${AURORA_KEEP_BOUNDARY:-} ]]; then
     [[ $selection == only || $selection == annotation ]] || usage
 fi
 if [[ $selection == explain || $selection == before-inline ]]; then
-    [[ $ir == no && -z $legacy && -z ${AURORA_SUB_OPS+x} && -z ${AURORA_SPLIT_NUM+x} && -z ${AURORA_FW_PROB+x} && -z ${AURORA_FW_TIMES+x} ]] || usage
+    [[ $selection == explain || -z $legacy ]] || usage
+    [[ $ir == no && -z ${AURORA_SUB_OPS+x} && -z ${AURORA_SPLIT_NUM+x} && -z ${AURORA_FW_PROB+x} && -z ${AURORA_FW_TIMES+x} ]] || usage
 fi
 [[ -n $out && -f $src ]] || usage
 [[ $out == /* ]] || out="$PWD/$out"
@@ -102,7 +103,12 @@ llvm=${LLVM_ROOT:-/opt/homebrew/opt/llvm@21}
     echo 'LLVM_ROOT 必须指向 LLVM 21。' >&2; exit 2; }
 compiler="$llvm/bin/$tool"
 backend_flags=("${flags[@]}")
-prepare_methods "$compiler"
+if [[ $selection == explain ]]; then
+    # Keep stdout identical to Functions.txt when normalizing legacy input.
+    prepare_methods "$compiler" >&2
+else
+    prepare_methods "$compiler"
+fi
 plugin=${AURORA_PLUGIN:-}
 if [[ -z $plugin ]]; then
     plugin="$work/Aurora.bundle"

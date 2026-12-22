@@ -1,4 +1,4 @@
-// Aurora 0.23.0: bounded numeric pipelines and local integer arithmetic edits.
+// Aurora 0.24.0: bounded numeric pipelines and local integer arithmetic edits.
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -15,6 +15,7 @@
 #include "llvm/Passes/PassPlugin.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Transforms/Scalar/Reg2Mem.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/LowerSwitch.h"
 #include "llvm/Transforms/Utils/PromoteMemToReg.h"
 #include <algorithm>
@@ -22,6 +23,7 @@
 #include <cstdlib>
 #include <cxxabi.h>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <random>
 #include <string>
@@ -886,7 +888,33 @@ bool addPlan(Module &M, SmallVectorImpl<Plan> &Work, StringRef Name,
 
 // Source selection is opt-in. A negative marker wins regardless of declaration
 // order. Ignore other tools' attributes; fail on unknown Aurora-prefixed names.
+constexpr StringLiteral SourceSteps[] = {"sub", "split", "fla", "wrap", "fw"};
+constexpr StringLiteral UnavailableSteps[] = {"bcf", "fco", "indibr", "strenc"};
+
+unsigned stepBit(StringRef Name, ArrayRef<StringLiteral> Steps) {
+  for (unsigned I = 0; I < Steps.size(); ++I)
+    if (Name == Steps[I])
+      return 1u << I;
+  return 0;
+}
+
+std::string stepList(unsigned Mask, ArrayRef<StringLiteral> Steps, bool Negative = false) {
+  std::string Result;
+  for (unsigned I = 0; I < Steps.size(); ++I) {
+    if (!(Mask & (1u << I)))
+      continue;
+    if (!Result.empty())
+      Result += ',';
+    if (Negative)
+      Result += "no";
+    Result += Steps[I].str();
+  }
+  return Result;
+}
+
 struct SourceFlags {
+  // Query metadata only. These bits never enter the executable plan.
+  unsigned InactiveExclusions = 0, Unsupported = 0, DeclaredVeto = 0;
   unsigned Enable = 0, Disable = 0;
   ForwardProfile Profile;
   std::optional<unsigned> SplitCount;
@@ -970,28 +998,24 @@ bool readAnnotations(Module &M, SourceMap &Flags, AnnotationMode Mode) {
       return true;
     }
     bool Negative = Name.consume_front("no");
-    if (Query && !Negative)
-      return true;
-    unsigned Bit = Name == "sub"     ? 1
-                   : Name == "split" ? 2
-                   : Name == "fla"   ? 4
-                   : Name == "wrap"  ? 8
-                   : Name == "fw"    ? 16
-                                     : 0;
+    unsigned Bit = stepBit(Name, SourceSteps);
     if (!Bit) {
-      bool Legacy = Name == "bcf" || Name == "fco" || Name == "indibr" ||
-                    Name == "strenc";
-      if (Legacy && Negative)
+      unsigned Missing = stepBit(Name, UnavailableSteps);
+      if (Query && Missing && Fn && !Fn->isDeclaration()) {
+        auto &State = Flags[Fn];
+        (Negative ? State.InactiveExclusions : State.Unsupported) |= Missing;
+      }
+      if (Query || (Missing && Negative))
         return true; // An unavailable step is already disabled.
-      if (Query)
-        return true;
-      if (Strict || Legacy)
+      if (Strict || Missing)
         return fail(Twine("unsupported flag: ") + Name);
       return true;
     }
     if (!Fn || Fn->isDeclaration())
-      return fail("a function definition is required");
+      return Query || fail("a function definition is required");
     SourceFlags &State = Flags[Fn];
+    if (Query && Negative)
+      State.DeclaredVeto |= Bit;
     if (Negative && (Bit == 8 || Bit == 16))
       Bit = 8 | 16;
     (Negative ? State.Disable : State.Enable) |= Bit;
@@ -1050,7 +1074,6 @@ bool readAnnotations(Module &M, SourceMap &Flags, AnnotationMode Mode) {
 }
 
 bool planAnnotations(Module &M, SourceMap &Flags, SmallVectorImpl<Plan> &Work) {
-  static constexpr const char *Names[] = {"sub", "split", "fla", "wrap", "fw"};
   for (auto &F : M) {
     auto It = Flags.find(&F);
     if (It == Flags.end())
@@ -1082,13 +1105,7 @@ bool planAnnotations(Module &M, SourceMap &Flags, SmallVectorImpl<Plan> &Work) {
           return isa<CallBase>(I) && !isa<IntrinsicInst>(I);
         }))
       Active = (Active & ~16u) | 8u;
-    std::string Options;
-    for (unsigned I = 0; I != 5; ++I)
-      if (Active & (1u << I)) {
-        if (!Options.empty())
-          Options += ',';
-        Options += Names[I];
-      }
+    auto Options = stepList(Active, SourceSteps);
     if (!addPlan(M, Work, F.getName(), Options))
       return false;
     if (Work.back().Sub)
@@ -1245,16 +1262,41 @@ bool confirmBoundary(Module &M, Function *Target) {
   return true;
 }
 
+void explainSource(const SourceFlags &Flags) {
+  const unsigned Active = Flags.Enable & ~Flags.Disable;
+  outs() << "\tsourceSteps=" << (Active ? stepList(Active, SourceSteps) : "none");
+  if (Flags.DeclaredVeto)
+    outs() << "\texcluded=" << stepList(Flags.DeclaredVeto, SourceSteps, true);
+  if (Flags.InactiveExclusions)
+    outs() << "\tinactiveExclusions="
+           << stepList(Flags.InactiveExclusions, UnavailableSteps, true);
+  if (Flags.Unsupported)
+    outs() << "\tunsupported=" << stepList(Flags.Unsupported, UnavailableSteps);
+}
+
 struct AuroraPass : PassInfoMixin<AuroraPass> {
   explicit AuroraPass(bool Clang = false) : FromClang(Clang) {}
   bool FromClang;
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &MA) {
     if (const char *Mode = std::getenv("AURORA_QUERY")) {
       bool Explain = StringRef(Mode) == "explain";
-      SourceMap Vetoes;
-      if (Explain && !readAnnotations(M, Vetoes, AnnotationMode::Query))
+      // The compiler consumes selected method markers before classifying
+      // numeric operations. Model this only on a copy for --explain; the
+      // caller's IR and every ordinary call must remain intact.
+      std::unique_ptr<Module> Copy;
+      if (Explain && llvm::any_of(M, [](Function &F) {
+            return F.getIntrinsicID() == Intrinsic::annotation;
+          }))
+        Copy = CloneModule(M);
+      Module &Scan = Copy ? *Copy : M;
+      SourceMap Profiles;
+      if (Explain && !readAnnotations(Scan, Profiles, AnnotationMode::Query))
         return PreservedAnalyses::all();
-      for (auto &F : M) {
+      if (Copy)
+        for (auto &Entry : Profiles)
+          for (auto *II : Entry.second.Markers)
+            II->eraseFromParent();
+      for (auto &F : Scan) {
         if (F.isDeclaration())
           continue;
         if (StringRef(Mode) == "before-inline") {
@@ -1268,32 +1310,38 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
         SmallVector<CallInst *, 4> Sites;
         StringRef Why = rejection(F);
         bool CanSplit = !Why.empty() && localSplitRejection(F).empty();
-        auto It = Vetoes.find(&F);
-        unsigned Veto = It == Vetoes.end() ? 0 : It->second.Disable;
+        auto It = Profiles.find(&F);
+        unsigned Veto = It == Profiles.end() ? 0 : It->second.Disable;
+        StringRef Name = F.getName();
+        if (Explain && Name.starts_with("\1") && isMethodLabel(Name.drop_front()) &&
+            lookupTarget(Scan, Name.drop_front()) == &F)
+          Name = Name.drop_front();
         if (Why.empty())
-          outs() << F.getName() << "\tblocks=" << F.size()
+          outs() << Name << "\tblocks=" << F.size()
                  << "\twrap=" << (canWrap(F) && !(Veto & 8) ? "yes" : "no");
         else if (Explain && forwardRejection(F, Sites).empty()) {
           bool Sub = !(Veto & 1) && localRejection(F).empty();
           bool FW = !(Veto & 16);
-          outs() << F.getName() << "\tblocks=" << F.size()
+          outs() << Name << "\tblocks=" << F.size()
                  << "\twrap=no\tpasses="
                  << (FW ? (Sub ? "sub,fw" : "fw") : (Sub ? "sub" : "none"))
                  << "\tfwSites=" << (FW ? Sites.size() : 0);
         } else if (StringRef LocalWhy = localRejection(F); LocalWhy.empty() || CanSplit) {
           bool Sub = !(Veto & 1) && LocalWhy.empty();
           bool Split = !(Veto & 2) && CanSplit;
-          outs() << F.getName() << "\tblocks=" << F.size()
+          outs() << Name << "\tblocks=" << F.size()
                  << "\twrap=no\tpasses="
                  << (Split ? (Sub ? "sub,split" : "split") : (Sub ? "sub" : "none"))
                  << "\tscope=local\tlimit=" << Why;
         } else if (Explain)
-          outs() << F.getName() << "\trejected=" << Why
+          outs() << Name << "\trejected=" << Why
                  << "\tlocal-rejected=" << LocalWhy;
         else
           continue;
         if (Explain && (Why.empty() || CanSplit || localRejection(F).empty()))
           outs() << "\tsubOps=" << describeSubOps((Veto & 1) ? 0 : eligibleSubOps(F));
+        if (Explain && It != Profiles.end())
+          explainSource(It->second);
         if (Veto & 16)
           outs() << "\tveto=nofw";
         if (Explain)
@@ -1566,7 +1614,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
 };
 } // namespace
 extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
-  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.23.0", [](PassBuilder &P) {
+  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.24.0", [](PassBuilder &P) {
             // Do not change an ordinary compilation just because the plugin
             // was loaded. The driver opts in only for this compiler process.
             if (const auto *A = std::getenv("AURORA_CLANG_ANNOTATIONS");

@@ -19,5 +19,10 @@
 #define hikari_nosplit() AURORA_METHOD(nosplit)
 #define hikari_nofla()   AURORA_METHOD(nofla)
 #define hikari_nofw()    AURORA_METHOD(nofw)
+/* Exclusions only: none of these steps is implemented by Aurora. */
+#define hikari_nobcf()    AURORA_METHOD(nobcf)
+#define hikari_nofco()    AURORA_METHOD(nofco)
+#define hikari_noindibr() AURORA_METHOD(noindibr)
+#define hikari_nostrenc() AURORA_METHOD(nostrenc)
 #endif
 #endif

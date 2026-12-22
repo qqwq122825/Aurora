@@ -126,3 +126,64 @@ reject 'standalone direct call' "$tmp/condition.m" --hikari-methods sub
 reject 'spelled directly' "$tmp/macro.m" --hikari-methods sub
 [[ $count == 13 ]]
 echo "legacy: rejected=$count noPartialOutput=ok"
+
+# Exclusions for unavailable passes never request work. Exercise the legacy
+# ABI, the header aliases and a complete query without emitting any objects.
+all=sub,nosub,split,nosplit,nofla,nofw,nobcf,nofco,noindibr,nostrenc
+llvm=${LLVM_ROOT:-/opt/homebrew/opt/llvm@21}
+fixture=Tests/Exclusions.m
+for ext in m mm; do
+    prefix="$tmp/scan-$ext"
+    cp "$fixture" "$prefix.$ext"
+    { echo '#define USE_AURORA_MACROS'; cat "$fixture"; } >"$prefix-macro.$ext"
+    ./clang-module macosx "$prefix" "$prefix.$ext" --hikari-methods "$all" --explain >"$prefix.txt"
+    ./clang-module macosx "$prefix-macro" "$prefix-macro.$ext" --explain >"$prefix-macro.txt"
+    cmp "$prefix.txt" "$prefix/Functions.txt"
+    cmp "$prefix.txt" "$prefix-macro.txt"
+    [[ ! -e "$prefix/Module.o" ]]
+    grep -F '+[Gauge read:]' "$prefix.txt" | grep -q 'sourceSteps=sub[[:space:]]excluded=nosplit,nofla,nofw[[:space:]]inactiveExclusions=nobcf,nofco,noindibr,nostrenc'
+    grep -F '+[Gauge fixed:]' "$prefix.txt" | grep -q 'sourceSteps=none[[:space:]]excluded=nosub'
+    grep -F '+[Gauge idle:]' "$prefix.txt" | grep -q 'sourceSteps=none[[:space:]]inactiveExclusions=nobcf'
+    # Serialize the result of the query pass and compare to plain opt output.
+    ir="$prefix/Module.ll"
+    "$llvm/bin/opt" -S -passes=verify "$ir" -o "$prefix.before"
+    AURORA_QUERY=explain "$llvm/bin/opt" -S -load-pass-plugin="$AURORA_PLUGIN" \
+        -passes=verify,aurora,verify "$ir" -o "$prefix.after" >"$prefix.query"
+    cmp "$prefix.before" "$prefix.after"
+    cmp "$prefix.query" "$prefix.txt"
+    grep -q 'call .*@llvm.annotation' "$prefix.after"
+    xcrun clang -O2 -c "$prefix.$ext" -o "$prefix-stock.o"
+    for mode in stock single macro auto; do
+        flags=(-O2)
+        obj="$prefix-stock.o"
+        if [[ $mode == stock ]]; then
+            flags=(-O2 -DREFERENCE)
+        else
+            args=(--hikari-methods "$all")
+            src="$prefix.$ext"
+            if [[ $mode == macro ]]; then args=(); src="$prefix-macro.$ext"; fi
+            if [[ $mode != auto ]]; then args+=(--only '+[Gauge read:]' --from-markers); fi
+            ./clang-module macosx "$prefix-$mode-build" "$src" "${args[@]}" --ir >"$prefix-$mode.log"
+            [[ $(grep -c '^Aurora .* source=' "$prefix-$mode.log") == 1 ]]
+            grep -q 'Gauge read:.*sub=2 split=0 cases=0 .*wrap=0' "$prefix-$mode.log"
+            obj="$prefix-$mode-build/Module.o"
+            xcrun nm -u "$obj" >"$prefix-$mode.undefined"
+            if grep -q 'hikari_' "$prefix-$mode.undefined"; then exit 1; fi
+        fi
+        xcrun clang "${flags[@]}" Tests/ExclusionsClient.c "$obj" -lobjc -lc++ -o "$prefix-$mode-client"
+        "$prefix-$mode-client" >"$prefix-$mode.result"
+        grep -x 'exclusions inputs=65536 mismatch=0 fixed=ok idle=ok' "$prefix-$mode.result"
+        cmp "$prefix-stock.result" "$prefix-$mode.result"
+    done
+    cmp "$prefix.$ext" "$fixture"
+done
+for step in bcf fco indibr strenc; do
+    echo "__attribute__((annotate(\"$step\"))) unsigned marked(unsigned x) { return x + 1u; }" >"$tmp/unsupported.c"
+    ./clang-module macosx "$tmp/check-$step" "$tmp/unsupported.c" --explain | grep -q "unsupported=$step"
+    reject 'unsupported flag:' "$tmp/unsupported.c" --only marked
+    reject 'use distinct' "$fixture" --hikari-methods "$step"
+done
+reject 'no active markers' "$fixture" --hikari-methods "$all" --from-markers --only '+[Gauge idle:]'
+reject 'negative annotation' "$fixture" --hikari-methods "$all" --only '+[Gauge fixed:]'
+[[ $count == 23 ]]
+echo 'exclusions: PASS query=unchanged legacy=ok macro=ok rejected=10'

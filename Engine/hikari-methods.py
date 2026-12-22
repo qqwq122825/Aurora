@@ -9,7 +9,8 @@ import subprocess
 import sys
 
 STEPS = {'sub', 'split', 'fla', 'fw'}
-ALLOWED = STEPS | {'no' + step for step in STEPS}
+EXCLUSIONS_ONLY = {'nobcf', 'nofco', 'noindibr', 'nostrenc'}
+ALLOWED = STEPS | {'no' + step for step in STEPS} | EXCLUSIONS_ONLY
 
 
 def require(condition, message):
@@ -127,7 +128,8 @@ def main():
     names = steps.split(',')
     require(source.suffix in ('.m', '.mm'), 'requires a .m or .mm input')
     require(len(set(names)) == len(names) and set(names) <= ALLOWED,
-            'use distinct sub, split, fla, fw or their no-prefixed forms')
+            'use distinct sub, split, fla, fw, their no-prefixed forms, '
+            'or the exclusions nobcf, nofco, noindibr, nostrenc')
     reserved = {'hikari_' + s: s for s in names}
     text = source.read_bytes()
     with (work / 'syntax.json').open('w+b') as f:
