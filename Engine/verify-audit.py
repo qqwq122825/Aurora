@@ -131,7 +131,71 @@ def test_words():
     print('review: PASS ARM64 words=29 widths=2')
 
 
+def verify_legacy(tmp):
+    flags = 'sub,split,fla,fw,nosub,nosplit'
+    client = TESTS/'LegacyClient.c'
+    text = (TESTS/'LegacyMethods.m').read_text()
+    # Compare both outputs to a separately compiled, unmodified translation
+    # unit whose legacy declarations resolve to inert test-only definitions.
+    for suffix, selector, steps in [('m', '+[LegacySensor level:]', []),
+                                    ('mm', '+[LegacySensor offset:]', ['--passes', 'sub'])]:
+        src = tmp/('旧版 方法.' + suffix)
+        src.write_text(text.replace('(void);', '();') if suffix == 'm' else text)
+        original = digest(src)
+        obj = tmp/('reference.' + suffix + '.o')
+        exe = tmp/('reference-' + suffix)
+        subprocess.run(['xcrun', 'clang', '-O2', '-c', src, '-o', obj], check=True)
+        subprocess.run(['xcrun', 'clang', '-O2', '-DREFERENCE', client, obj, '-lobjc',
+                        '-lc++', '-o', exe], check=True)
+        expected = subprocess.check_output([exe])
+        require(expected == b'legacy inputs=65536 mismatch=0 ordinaryCalls=65536\n', 'bad reference')
+        out = tmp/('legacy-' + suffix)
+        report = invoke(out, '--source', src, '--hikari-methods', flags, '--only', selector,
+                        *steps, '--run-client', client)
+        require(report['hikari_methods'] == dict(reserved=flags.split(','), calls=9,
+                                                  source_sha256=original), 'wrong marker set')
+        require(report['changed'] == [selector] and report['defined'] == 8, 'method scope')
+        require(report['runtime'] == 'matched' and digest(src) == original, 'input changed')
+        require(not list((out/'Build').glob('.methods.*')), 'overlay leaked')
+        review_report(out, report['instruction_review'])
+        for mode in ('Plain', 'Only'):
+            member = out/mode/'from-archive.o'
+            imports = subprocess.check_output(['xcrun', 'nm', '-u', member], text=True)
+            require(sorted(s for s in imports.splitlines() if s.startswith('_hikari_')) ==
+                    ['_hikari_nofw', '_hikari_other'], 'unreserved call lost or marker remained')
+            require((out/mode/'stdout.bin').read_bytes() == expected, 'reference mismatch')
+    # A real Foundation import, instance selector and no client.
+    src = TESTS/'LegacyFoundation.m'
+    out = tmp/'legacy-instance'
+    result = invoke(out, '--source', src, '--hikari-methods', 'sub,fla,nofla,fw,nofw',
+                    '--only=-[DeviceReading read:]', '--passes', 'sub')
+    require(result['changed'] == ['-[DeviceReading read:]'] and
+            result['hikari_methods']['calls'] == 5 and result['runtime'] == 'not-run',
+            'incorrect instance result')
+    review_report(out, result['instruction_review'])
+
+    bad = tmp/'bad.m'
+    bad.write_text(text.replace('extern void hikari_sub(void);', 'extern void hikari_sub();')
+                   .replace('hikari_sub();\n    hikari_split();', 'hikari_sub(value);\n    hikari_split();'))
+    main = TESTS/'LegacyMethods.m'
+    level = '+[LegacySensor level:]'
+    for src, names, selector, extra, error in [
+        (main, flags, '+[LegacySensor original:]', ['--passes', 'sub'], 'negative annotation'),
+        (main, flags, '+[LegacySensor offset:]', ['--passes', 'split'], 'negative annotation'),
+        (bad, flags, level, [], 'standalone direct call'),
+        (main, 'sub,sub', level, [], 'use distinct'),
+        (main, 'nofla', level, [], 'no matching method call'),
+        (main, flags, 'legacy_level', [], 'exact Objective-C method'),
+        (main, flags, level, ['--keep-boundary'], 'direct calls'),
+        (client, flags, level, [], '.m or .mm'),
+    ]:
+        invoke(tmp/'invalid-method', '--source', src, '--only', selector,
+               '--hikari-methods', names, *extra, error=error)
+    print('legacy audit: PASS class=2 instance=1 reference=2 rejected=8')
+
+
 def verify(tmp):
+    verify_legacy(tmp)
     test_words()
     source = tmp/'有空格 Partition.c'
     source.write_bytes((TESTS/'Partition.c').read_bytes())

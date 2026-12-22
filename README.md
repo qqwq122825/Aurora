@@ -1,4 +1,4 @@
-# Aurora 0.20.0
+# Aurora 0.21.0
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -266,3 +266,24 @@ fw,fw_times=1 neighbor
 这里的标记清单是对文件中保留名称的声明，不是要应用到每个函数的步骤。
 去掉 `--only` 后按各方法的标记选择。仅当这些名字确实是编译指令时使用此选项；
 不能用它区分签名完全相同的外部业务函数。更多限制见[先读我第 11 节](先读我.txt)。
+
+### 在旧式源文件中核对一个方法
+
+```sh
+./Aurora.command --audit LegacyCheck --source Engine/Tests/LegacyMethods.m \
+  --hikari-methods sub,split,fla,fw,nosub,nosplit \
+  --only '+[LegacySensor level:]' --run-client Engine/Tests/LegacyClient.c
+./Aurora.command --review LegacyCheck
+```
+
+这条命令处理一个类方法。实例方法写成 `--only='-[DeviceReading read:]'`。不提供 `--run-client` 就只编译并检查静态库。例如：
+
+```sh
+./Aurora.command --audit InstanceCheck --source Engine/Tests/LegacyFoundation.m \
+  --hikari-methods sub,fla,nofla,fw,nofw --only='-[DeviceReading read:]' --passes sub
+```
+
+- 清单只声明本文件中哪些外部名称是编译标记。切勿把真实的业务函数列入清单。未列出的调用仍按普通代码处理。
+- `.m` 还接受旧式的 `extern void hikari_sub();`，但只接受明确的无参调用。新代码优先写 `extern void hikari_sub(void);`。有参数、宏展开、取地址或条件内的标记调用均拒绝。
+- 两组从同一份标记归一化后的 IR 开始比较。仅所选方法应用 `--only` 的默认步骤或显式 `--passes`。例如 `nosplit` 仍会否决显式的 `split`。清单不触发自动批量选择，也不与 `--keep-boundary` 混用。
+- `summary.json` 的 `hikari_methods` 记录清单、调用数和原始源码 SHA-256。临时文件映射不保留。

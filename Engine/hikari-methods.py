@@ -80,9 +80,12 @@ def normalize(source, text, nodes, reserved, plain):
         if kind == 'FunctionDecl' and name in reserved:
             # Definitions, aliases, overloads, attributes, and namespaces are
             # not declarations of the reserved legacy ABI. Never remove them.
-            expected = 'void ()' if source.suffix == '.mm' else 'void (void)'
+            # Old .m files can declare an unspecified parameter list. Accept
+            # that spelling only for explicitly reserved names. Every use
+            # must still be a literal zero-argument statement below.
+            expected = {'void ()'} if source.suffix == '.mm' else {'void (void)', 'void ()'}
             require(node.get('storageClass') == 'extern' and
-                    node['type']['qualType'] == expected and not node.get('inner') and
+                    node['type']['qualType'] in expected and not node.get('inner') and
                     all(x['kind'] in ('TranslationUnitDecl', 'LinkageSpecDecl') for x in parents),
                     name + ': expected a global extern void declaration without attributes')
             decls[node['id']] = name

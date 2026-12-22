@@ -40,6 +40,8 @@ def options():
     target.add_argument('--signature', metavar='TEXT', help='exact Swift or C++ signature from --explain')
     target.add_argument('--only', metavar='SYMBOL', help='exact IR name or printable Objective-C method')
     p.add_argument('--keep-boundary', action='store_true', help='preserve one directly called Clang definition before optimization')
+    p.add_argument('--hikari-methods', metavar='STEPS',
+                   help='reserve legacy marker names in one Objective-C or Objective-C++ file')
     p.add_argument('--module', help='required module name for Swift')
     p.add_argument('--passes', help='comma-separated subset of sub,split,fla,ssa')
     p.add_argument('--sub-ops', help='plus-separated subset of add,sub,mul,and,or,xor')
@@ -67,6 +69,14 @@ def options():
     if not args.source.is_dir() and not args.source.is_file():
         p.error('source not found')
     args.direct_calls = None
+    args.legacy = None
+    if args.hikari_methods is not None:
+        if not args.hikari_methods or args.swift or args.source.suffix not in {'.m', '.mm'}:
+            p.error('--hikari-methods requires a nonempty list and a .m or .mm file')
+        if not args.only or not args.only.startswith(('+[', '-[')) or not args.only.endswith(']'):
+            p.error('--hikari-methods requires --only with one exact Objective-C method')
+        if args.keep_boundary:
+            p.error('--keep-boundary is for direct calls, not Objective-C method dispatch')
     if args.swift:
         if args.keep_boundary:
             p.error('--keep-boundary requires a C-family source')
@@ -196,6 +206,32 @@ def clang_source(path):
     return ('clang++', '-std=c++17') if path.suffix in CXX else ('clang', '-std=c17')
 
 
+def compile_clang_ir(args, build, sdk, run, flags, front):
+    compiler, dialect = clang_source(args.source)
+    command = [TOOLS/compiler, dialect, '-target', TARGET, '-isysroot', sdk, '-O2', '-I', HERE]
+
+    def emit(*overlay):
+        run(*command, *flags, *overlay, '-emit-llvm', '-S', args.source,
+            '-o', build/'Scene.ll', settings=front)
+
+    if not args.hikari_methods:
+        emit()
+        return
+    # Normalize exactly once. Both backends start with the same input IR;
+    # no unmodified build links the marker calls as external functions.
+    original = sha(args.source.read_bytes())
+    names = args.hikari_methods.split(',')
+    with tempfile.TemporaryDirectory(dir=build, prefix='.methods.') as folder:
+        status = run(sys.executable, HERE/'hikari-methods.py', args.source, folder,
+                     args.hikari_methods, 'only', *command)
+        match = re.fullmatch(r'hikari-methods: calls=(\d+) flags=(\d+) mode=only\n', status)
+        require(match and int(match[2]) == len(names) <= int(match[1]),
+                'missing legacy marker confirmation')
+        emit('-ivfsoverlay', Path(folder)/'methods.json')
+    require(sha(args.source.read_bytes()) == original, 'source changed during method audit')
+    args.legacy = dict(reserved=names, calls=int(match[1]), source_sha256=original)
+
+
 def build_ir(args, build, sdk, run):
     env = {}
     if args.passes:
@@ -218,15 +254,13 @@ def build_ir(args, build, sdk, run):
                   *selection, settings=env)
     else:
         build.mkdir()
-        compiler, dialect = clang_source(args.source)
         front = {}
         flags = []
         if args.keep_boundary:
             flags.append('-fpass-plugin=' + str(plugin))
             front = {'AURORA_CLANG_ANNOTATIONS': '1', 'AURORA_KEEP_BOUNDARY': 'baseline',
                      'AURORA_SIGNATURE' if args.signature else 'AURORA_ONLY': selection[1]}
-        run(TOOLS/compiler, dialect, '-target', TARGET, '-isysroot', sdk, '-O2', *flags,
-            '-I', HERE, '-emit-llvm', '-S', args.source, '-o', build/'Scene.ll', settings=front)
+        compile_clang_ir(args, build, sdk, run, flags, front)
         log = run(HERE/'aurora', build/'Scene.ll', build/'Result.ll',
                   *selection, settings=env)
     if args.signature:
@@ -300,6 +334,7 @@ def audit(args, out):
     before, after, stats = build_ir(args, build, sdk, run)
     report = dict(schema=1, demo=args.demo, symbol=args.only, signature=args.signature, defined=len(before), changed=[args.only], stats=stats,
                   keep_boundary=args.keep_boundary, direct_calls=args.direct_calls,
+                  hikari_methods=args.legacy,
                   target=TARGET, module=args.module, passes=args.passes, sub_ops=args.sub_ops, split_num=args.split_num,
                   ir_sha256={label: sha(defs[args.only].encode()) for label, defs in
                              [('Plain', before), ('Only', after)]},
@@ -369,7 +404,7 @@ def render(out, report):
     plain, only = report['builds'].values()
     comparison = report['comparison']
     heading = '相同' if comparison['archive']['target_equal'] else '不同'
-    md = ['# Aurora 0.20.0 · 单函数静态对照', '',
+    md = ['# Aurora 0.21.0 · 单函数静态对照', '',
           f'**静态库中目标符号的指令字节{heading}。** 统一使用同一份优化后的 IR 和同一后端。',
           f'共 {report["defined"]} 个原始函数定义，只有指定函数的 IR 发生变化，未增删函数。', '',
           '~~~text', *([report['signature']] if report['signature'] else []), report['symbol'], report['stats'].strip(), '~~~', '',
@@ -384,6 +419,11 @@ def render(out, report):
             md.append('|%s|%s|%d|%d|%d|%d|%d|%d|' % (title, kind, m['instructions'], m['bytes'],
                       m['branches'], m['conditional'], m['backward'], m['indirect']))
     md += ['', '## 对照与限制', '', '- 以 __text 的末地址为上限，不计入相邻的链接器桩。']
+    if report['hikari_methods']:
+        legacy = report['hikari_methods']
+        md += [f'- Hikari 旧式方法标记：两组统一解析 {legacy["calls"]} 处调用，清单为 ' +
+               '、'.join(legacy['reserved']) + '。',
+               '- 单函数比较从标记归一化后的同一份 IR 开始。清单声明哪些名称是标记，并非全局开启这些步骤。']
     if report['keep_boundary']:
         md.append(f'- 两个版本都在优化前仅为所选函数保留调用边界。优化后输入 IR 中仍有 {report["direct_calls"]} 处模块内直接调用。')
         md.append('- 对照只衡量保留边界之后的变换，不包含禁止内联本身的开销。')

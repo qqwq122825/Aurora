@@ -1,4 +1,4 @@
-AURORA   /   Swift + LLVM 21   ·   0.20.0
+AURORA   /   Swift + LLVM 21   ·   0.21.0
 适用于 macOS 的源码预览，独立实现，不是 Hikari 的完整移植版。
 
 01  只处理一个函数（推荐）
@@ -198,7 +198,8 @@ vectorSub 是已替换的向量指令数，计入 sub 总数；为零时不显�
 
 清单可包含 sub、split、fla、fw、nosub、nosplit、nofla、nofw，不带 hikari_ 前缀，不能重复。
 列出的每一项都必须在这个文件中有直接标记调用。使用 extern void hikari_sub(void); 这类全局声明，
-在方法体最外层写独立的 hikari_sub(); 调用。不要用同名普通业务函数，特别是签名一致而在其他
+在方法体最外层写独立的 hikari_sub(); 调用。旧版 .m 也可写 extern void hikari_sub();，但调用仍不可传参。
+不要用同名普通业务函数，特别是签名一致而在其他
 文件中实现的外部函数：启用这个选项即明确把列出的名称指定为编译指令。
 拒绝宏展开、条件内调用、取地址、当前编译单元内的实现、带参数或属性的声明等不明确形式。
 
@@ -207,6 +208,12 @@ vectorSub 是已替换的向量指令数，计入 sub 总数；为零时不显�
 标记归一化先于函数选择，--only 限制变换范围，不意味着未选方法还要链接标记函数。
 fw 适配内部 C 调用约定的数值方法，要求 self 和 _cmd 未参与计算；--only 仍不创建包装函数。
 本选项不能使不支持的业务逻辑或步骤变为可处理，也不改变第 06 节的数值和局部模式限制。
+
+单方法对照（源码保持不变）：
+  ./Aurora.command --audit LegacyCheck --source Engine/Tests/LegacyMethods.m --hikari-methods sub,split,fla,fw,nosub,nosplit --only '+[LegacySensor level:]' --run-client Engine/Tests/LegacyClient.c
+  ./Aurora.command --review LegacyCheck
+对照从两组共同的标记归一化结果开始。必须用 --only 指定一个方法，不能同时要求 --keep-boundary。
+省略 --run-client 只比较静态库；实例方法用 --only='-[类名 方法名:]'。详见 README 的旧式方法示例。
 
 12. 只处理一个调用者（fw）
   ./Engine/clang-module macosx ForwardObject Engine/Tests/Forward.c --rules Engine/Tests/Forward.rules -fw_times=2 -fw_prob=100 --ir
