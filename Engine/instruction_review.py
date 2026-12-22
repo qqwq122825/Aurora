@@ -266,7 +266,77 @@ def words(folder, layer, build, native, current, peers):
     return result, snapshot
 
 
-def review(root, report, scope=False):
+def relocation_review(root, report, native, snapshots):
+    """Correlate offsets only. Neither resolve linked destinations nor change scope."""
+    import sys
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        from mach_object import text_relocations
+    finally:
+        sys.path.pop(0)
+
+    tables = []
+    for label in ('Plain', 'Only'):
+        build = report['builds'][label]
+        obj = read(root/label/'from-archive.o')
+        check(sha(obj) == build['member_sha256'], 'relocation object mismatch')
+        tables.append(text_relocations(obj, build['archive']))
+    return correlate_sites(native, snapshots, tables)
+
+
+def same_fixup_field(kind, obj, plain, only):
+    """Require all bits outside the relocation field to match the archived word."""
+    if kind == 'BRANCH26' and obj & 0x7c000000 == 0x14000000:  # B or BL
+        mask = 0x03ffffff
+    elif kind in ('PAGE21', 'GOT_LOAD_PAGE21') and obj & 0x9f000000 == 0x90000000:
+        mask = 0x60ffffe0  # ADRP: immlo and immhi
+    elif kind in ('PAGEOFF12', 'GOT_LOAD_PAGEOFF12') and (
+            obj & 0xffc00000 == 0x91000000 or obj & 0x3b000000 == 0x39000000):
+        mask = 0x003ffc00  # ADD Xd, Xn, #imm12 or unsigned-offset load/store
+    else:
+        return False
+    return not (((plain ^ obj) | (only ^ obj)) & ~mask)
+
+
+def correlate_sites(native, snapshots, tables):
+    (a, _), (b, _) = snapshots['archive']
+    (x, _), (y, _) = snapshots['executable']
+    covered, unresolved = [], []
+    for name in sorted((x.keys() & y.keys()) - {native}):
+        left, right = x[name][1], y[name][1]
+        if left == right:
+            continue
+        if name not in a or name not in b or a[name][1] != b[name][1]:
+            unresolved.append(dict(symbol=name, reason='missing or different object code'))
+            continue
+        if len(left) != len(right) or len(left) != len(a[name][1]):
+            unresolved.append(dict(symbol=name, reason='different symbol lengths'))
+            continue
+        sites, unmatched = [], []
+        for offset in range(0, len(left), 4):
+            if left[offset:offset+4] == right[offset:offset+4]:
+                continue
+            old, new = a[name][0]+offset, b[name][0]+offset
+            rec = tables[0].get(old)
+            words = (int.from_bytes(code[offset:offset+4], 'little')
+                     for code in (a[name][1], left, right))
+            if not rec or rec != tables[1].get(new) or not same_fixup_field(rec[0], *words):
+                unmatched.append(offset)
+                continue
+            sites.append(dict(offset=offset, kind=rec[0], reference=rec[1], addend=rec[2],
+                              plain_object=old, only_object=new,
+                              plain_pc=x[name][0]+offset, only_pc=y[name][0]+offset))
+        if unmatched:
+            unresolved.append(dict(symbol=name, reason='unmatched relocation or instruction field',
+                                   offsets=unmatched, matched_sites=sites))
+        else:
+            covered.append(dict(symbol=name, sites=sites))
+    return dict(changed_peers=len(covered)+len(unresolved), covered_peers=len(covered),
+                covered=covered, unresolved=unresolved)
+
+
+def review(root, report, scope=False, relocations=False):
     check(type(report['schema']) is int and report['schema'] in (1, 2) and
           report['target'] == TARGET, 'unsupported audit format')
     symbol = report['symbol']
@@ -279,6 +349,9 @@ def review(root, report, scope=False):
     check(set(report['comparison']) == set(layers) and set(report['builds']) == {'Plain', 'Only'},
           'incomplete report')
     current = 'file_offset' in report['builds']['Plain']['archive']
+    if relocations:
+        check(report['schema'] == 2 and runtime == 'matched',
+              'relocations require a linked version 2 audit')
     scope = scope or report['schema'] == 2
     check(not scope or current, 'scope requires a file-offset audit')
     for name in ('Plain', 'Only'):
@@ -316,6 +389,8 @@ def review(root, report, scope=False):
                                archives='full-digest' if report['schema'] == 2 else 'member-only',
                                layers={k: peer_review(k, native, snapshots[k], peers, report)
                                        for k in layers})
+    if relocations:
+        result['relocations'] = relocation_review(root, report, native, snapshots)
     return result
 
 
@@ -389,6 +464,8 @@ def main():
     parser.add_argument('directory', type=Path)
     parser.add_argument('--scope', action='store_true',
                         help='check legacy audit scope or require unchanged neighbors in a library')
+    parser.add_argument('--relocations', action='store_true',
+                        help='check linked peer differences against both arm64 object relocation tables')
     args = parser.parse_args()
     root = args.directory
     try:
@@ -396,10 +473,12 @@ def main():
         report = json.loads(read(root/'summary.json'))
         check(isinstance(report, dict), 'expected a report object')
         if 'schema' not in report and 'members' in report:
+            check(not args.relocations, 'relocations require a linked single-function audit')
             result = review_library(root, report, args.scope)
         else:
-            result = review(root, report, args.scope)
+            result = review(root, report, args.scope, args.relocations)
             saved = dict(result)
+            saved.pop('relocations', None)
             if report['schema'] == 1:
                 saved.pop('scope', None)
             if result['verification'] == 'file-offset' or 'instruction_review' in report:

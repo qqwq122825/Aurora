@@ -1,4 +1,4 @@
-# Aurora 0.35.0
+# Aurora 0.35.1
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -84,6 +84,19 @@ ctest --test-dir .build/regression -V
 |`displacement_only`|仅限链接后程序：所有差异处都是同类型的 ARM64 B 或 BL，相对位移变化但仍指向同名且地址唯一的已跟踪函数入口。记录函数内偏移、两边的指令地址和有符号位移。|
 |`other_changes`|其他字节变化，包括长度变化、无法解析或目标不一致的跳转。不自动归因为另一函数被处理。|
 |`missing_plain` / `missing_only`|在对应构建中没有定位到的候选符号。没有计入相同数量。|
+
+### 链接后其他函数也有差异，如何核对？
+
+```sh
+./Aurora.command --review SingleFunctionAudit --relocations
+```
+
+只适用于包含客户端的第 2 版单函数报告。默认复核结果不变。额外的 `relocations` 按函数列出链接后有差异的非目标符号（`changed_peers`）；缺失的符号仍见 `scope`，不计为相同。
+
+- `covered`：两份归档里的该函数字节相同，四个区间等长。每处不同的指令在两边对象的相同函数偏移上均有匹配的 ARM64 外部重定位，类型、引用名、加数一致，并且两份链接结果在立即数字段之外的位都与归档相同。检查 B/BL、ADRP、部分 ADD 和访存指令，明细含相对字节偏移、对象地址和链接后地址。
+- `unresolved`：任一位置无法对应就保留整个函数，列出原因。链接器改写指令、符号区间有填充等也可能导致无法对应。
+
+位置吻合不证明最终地址、被调用实体或语义相同，不从 `other_changes` 中删去任何差异。核对不加载或运行报告中的程序。可在默认示例上运行 `python3 Engine/verify-relocations.py SingleFunctionAudit` 检验解析和只读行为。
 
 **旧报告**：第 1 版默认保留原输出。若具备文件偏移和完整文件，可用 `./Aurora.command --review 旧报告目录 --scope` 追加范围检查。旧版缺少整库摘要，只验证实际成员（`member-only`），覆盖范围也以当时记录的候选符号为准。只有指令序列的旧报告（`legacy-sequence`）不支持追加检查。
 
