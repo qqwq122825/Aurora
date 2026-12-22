@@ -31,3 +31,6 @@ __pycache__/
 /ByCurve/
 /Xcode/build/
 /Xcode/AuroraSample.xcodeproj/project.xcworkspace/
+/SwiftVector/
+/CVector/
+/LanesKit/

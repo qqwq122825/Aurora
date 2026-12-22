@@ -1,4 +1,4 @@
-// Aurora 0.9.0: bounded numeric pipelines and local integer arithmetic edits.
+// Aurora 0.10.0: bounded numeric pipelines and local integer arithmetic edits.
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -31,8 +31,45 @@ bool scalar(Type *T) {
          T->isFloatTy() || T->isDoubleTy();
 }
 
+// Only accept fixed-width register values. Boolean masks may flow through
+// comparisons and selects but are not integer substitution candidates.
+bool fixedLanes(Type *T) {
+  auto *V = dyn_cast<FixedVectorType>(T);
+  if (!V)
+    return false;
+  unsigned N = V->getNumElements();
+  if (N < 2 || N > 16)
+    return false;
+  Type *E = V->getElementType();
+  if (E->isIntegerTy(1))
+    return true;
+  if (!(E->isIntegerTy(8) || E->isIntegerTy(16) || E->isIntegerTy(32) ||
+        E->isIntegerTy(64) || E->isFloatTy() || E->isDoubleTy()))
+    return false;
+  return N * E->getScalarSizeInBits() <= 128;
+}
+
+bool unsupportedVector(Type *T) { return T->isVectorTy() && !fixedLanes(T); }
+
+// Apply the same bounds even when the function returns a scalar or void.
+// In particular, a vector store must not bypass the local-mode gate.
+bool hasUnsupportedVector(Function &F) {
+  if (unsupportedVector(F.getReturnType()) ||
+      llvm::any_of(F.args(),
+                   [](Argument &A) { return unsupportedVector(A.getType()); }))
+    return true;
+  for (Instruction &I : instructions(F)) {
+    if (unsupportedVector(I.getType()))
+      return true;
+    for (Value *V : I.operands())
+      if (unsupportedVector(V->getType()))
+        return true;
+  }
+  return false;
+}
+
 bool numeric(Type *T) {
-  if (scalar(T))
+  if (scalar(T) || fixedLanes(T))
     return true;
   auto *S = dyn_cast<StructType>(T);
   return S && !S->isOpaque() && S->getNumElements() &&
@@ -47,6 +84,10 @@ bool numericIntrinsic(Intrinsic::ID ID) {
   case Intrinsic::usub_with_overflow:
   case Intrinsic::smul_with_overflow:
   case Intrinsic::umul_with_overflow:
+  case Intrinsic::sadd_sat:
+  case Intrinsic::uadd_sat:
+  case Intrinsic::ssub_sat:
+  case Intrinsic::usub_sat:
   case Intrinsic::smin:
   case Intrinsic::smax:
   case Intrinsic::umin:
@@ -74,10 +115,12 @@ StringRef rejection(Function &F) {
   if (F.isVarArg() || F.hasFnAttribute(Attribute::Naked) || F.hasOptNone() ||
       F.hasFnAttribute(Attribute::StrictFP) || F.hasPersonalityFn())
     return "attributes-or-ABI";
-  if (!numeric(F.getReturnType()))
-    return "return-type";
   if (F.size() > 128 || F.getInstructionCount() > 1024)
     return "size-limit";
+  if (hasUnsupportedVector(F))
+    return "unsupported-vector";
+  if (!numeric(F.getReturnType()))
+    return "return-type";
   unsigned SwitchCases = 0;
   for (BasicBlock &BB : F) {
     if (BB.hasAddressTaken())
@@ -114,13 +157,14 @@ StringRef rejection(Function &F) {
         if (!numeric(II->getType()))
           return "intrinsic-result";
         for (Value *V : II->args())
-          if (!scalar(V->getType()))
+          if (!scalar(V->getType()) && !fixedLanes(V->getType()))
             return "intrinsic-argument";
         continue;
       }
       if (!isa<PHINode, BinaryOperator, ICmpInst, FCmpInst, SelectInst,
                CastInst, FreezeInst, UnaryOperator, ExtractValueInst,
-               InsertValueInst>(I))
+               InsertValueInst, ExtractElementInst, InsertElementInst,
+               ShuffleVectorInst>(I))
         return I.getOpcodeName();
       if (!numeric(I.getType()))
         return "instruction-result";
@@ -134,7 +178,12 @@ StringRef rejection(Function &F) {
 
 // Use the same predicate for the capability report and the actual work list.
 bool isSubCandidate(const BinaryOperator &Op) {
-  if (!Op.getType()->isIntegerTy() || !scalar(Op.getType()))
+  Type *T = Op.getType();
+  if (T->isVectorTy()) {
+    Type *Lane = T->getScalarType();
+    if (!fixedLanes(T) || !Lane->isIntegerTy() || Lane->isIntegerTy(1))
+      return false;
+  } else if (!T->isIntegerTy() || !scalar(T))
     return false;
   switch (Op.getOpcode()) {
   case Instruction::Add:
@@ -161,6 +210,8 @@ StringRef localRejection(Function &F) {
       (F.getCallingConv() != CallingConv::C &&
        F.getCallingConv() != CallingConv::Swift))
     return "attributes-size-or-ABI";
+  if (hasUnsupportedVector(F))
+    return "unsupported-vector";
   for (const auto &A : F.args())
     if (A.hasAttribute(Attribute::SwiftError) ||
         A.hasAttribute(Attribute::SwiftAsync))
@@ -216,7 +267,8 @@ StringRef localRejection(Function &F) {
       } else if (!isa<ReturnInst, BranchInst, GetElementPtrInst, PHINode,
                       ICmpInst, FCmpInst, SelectInst, CastInst, FreezeInst,
                       AllocaInst, UnaryOperator, ExtractValueInst,
-                      InsertValueInst>(I))
+                      InsertValueInst, ExtractElementInst, InsertElementInst,
+                      ShuffleVectorInst>(I))
         return I.getOpcodeName();
     }
   }
@@ -254,7 +306,7 @@ Shape protectedShape(Function &F) {
 
 // Use each operand once, including undef. Don't transfer wrap/disjoint flags
 // to expressions for which the corresponding flags would not be valid.
-unsigned substitute(Function &F) {
+unsigned substitute(Function &F, unsigned &VectorSub) {
   SmallVector<BinaryOperator *> Work;
   for (Instruction &I : instructions(F))
     if (auto *Op = dyn_cast<BinaryOperator>(&I); Op && isSubCandidate(*Op))
@@ -282,6 +334,7 @@ unsigned substitute(Function &F) {
     default:
       continue;
     }
+    VectorSub += Op->getType()->isVectorTy();
     Op->replaceAllUsesWith(New);
     Op->eraseFromParent();
     ++Count;
@@ -737,7 +790,8 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
       Shape BeforeShape;
       if (P.Local)
         BeforeShape = protectedShape(*F);
-      unsigned Sub = P.Sub ? substitute(*F) : 0;
+      unsigned VectorSub = 0;
+      unsigned Sub = P.Sub ? substitute(*F, VectorSub) : 0;
       unsigned Split = P.Split ? splitBlocks(*F) : 0;
       unsigned Cases = P.Fla ? flatten(*F, AM, Seed) : 0;
       unsigned Promoted = P.SSA ? restoreSSA(*F) : 0;
@@ -767,6 +821,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
       Log << " sub=" << Sub << " split=" << Split << " cases=" << Cases
           << " blocks=" << Before << "->" << After
           << " wrap=" << unsigned(P.Wrap) << " seed=" << Seed
+          << (VectorSub ? " vectorSub=" + std::to_string(VectorSub) : "")
           << (P.Local ? " scope=local shape=ok" : "")
           << (P.SSA ? " ssa=1 promoted=" + std::to_string(Promoted) : "")
           << (Only        ? " source=only"
@@ -782,7 +837,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
 };
 } // namespace
 extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
-  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.9.0", [](PassBuilder &P) {
+  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.10.0", [](PassBuilder &P) {
             // Do not change an ordinary compilation just because the plugin
             // was loaded. The driver opts in only for this compiler process.
             if (const auto *A = std::getenv("AURORA_CLANG_ANNOTATIONS");

@@ -1,0 +1,7 @@
+# Examples for the Swift Lanes module, not the native C file.
+sub,split,ssa,wrap $s5Lanes13shiftChannelsys5SIMD4Vys6UInt32VGAG_AGtF
+sub,split,ssa $s5Lanes11adjustBytesys6SIMD16Vys5UInt8VGAG_AFtF
+sub $s5Lanes10swapHalvesys5SIMD8Vys6UInt16VGAG_AGtF
+split,ssa $s5Lanes5blendys5SIMD4VySfGAE_AEtF
+sub $s5Lanes06updateA0ys6UInt32Vs5SIMD4VyADGz_AGtF
+sub,split,ssa $s5Lanes6chooseys5SIMD4Vys5Int32VGAG_AGtF

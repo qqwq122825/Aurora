@@ -1,4 +1,4 @@
-AURORA   /   Swift + LLVM 21   ·   0.9.0
+AURORA   /   Swift + LLVM 21   ·   0.10.0
 适用于 macOS 的源码预览，独立实现，不是 Hikari 的完整移植版。
 
 01  只处理一个函数（推荐）
@@ -113,7 +113,7 @@ V0.5 的直接符号参数继续可用。
 
 06  控制范围
 传统符号列表模式（不带 --only）AURORA_PASSES 默认 sub,split,fla,wrap，按固定顺序执行所选项：
-  sub    等价替换标量整数加、减、与、或、异或，保留有溢出约束的原指令。
+  sub    等价替换标量或定长向量整数加、减、与、或、异或，保留有溢出约束的原指令。
   split  在可拆分基本块的中点拆一次。
   fla    降低 switch、处理跨块 SSA 值，以状态分派连接分支，支持循环和 PHI。
   ssa    在 fla 基础上重建 SSA；与 fla 不能同时选。
@@ -153,8 +153,8 @@ import AuroraScene。不应同时链接示例源码与同名二进制模块。�
 
 08  Xcode 工具链
 直接打开 Package.swift 运行 AuroraCheck 是原生对照，不会启用 Pass。
-「生成工具链.command」只在本目录生成 AuroraSwift09.xctoolchain，复用本机 Xcode。
-可直接执行 ./AuroraSwift09.xctoolchain/usr/bin/aurora-swift-check。
+「生成工具链.command」只在本目录生成 AuroraSwift10.xctoolchain，复用本机 Xcode。
+可直接执行 ./AuroraSwift10.xctoolchain/usr/bin/aurora-swift-check。
 不会安装或切换默认工具链；选中菜单也不会自动处理任意 App。
 
 09  Xcode 原生静态库工程
@@ -163,3 +163,18 @@ import AuroraScene。不应同时链接示例源码与同名二进制模块。�
 执行 ./Aurora.command --xcode 会在临时副本里跑工程构建、增量检查、静态库成员比较和独立客户端。
 这条规则面向独立的 C 系源文件，不接管 Swift 编译或复杂工程的所有编译参数。
 完整接入步骤、输出路径和限制见 Xcode/README.md。
+
+10  定长 SIMD
+运行 ./Aurora.command --simd。单函数示例：
+  ./Engine/swift-module macosx Lanes SwiftVector Engine/Tests/Lanes.swift --only '$s5Lanes13shiftChannelsys5SIMD4Vys6UInt32VGAG_AGtF'
+  ./Engine/clang-module macosx CVector Engine/Tests/Lanes.c --only pixel --ir
+  ./Engine/xcframework Lanes LanesKit Engine/Tests/Lanes.swift --only '$s5Lanes13shiftChannelsys5SIMD4Vys6UInt32VGAG_AGtF'
+如需对六个 Swift 示例分别指定步骤，用 --rules Engine/Tests/Lanes.rules 代替 --only 和符号名。
+
+支持 2 到 16 个通道、总宽不超过 128 位的定长整数向量（8/16/32/64 位元素）和 Float、Double 向量。
+可保留通道提取、插入、重排、比较与选择。i1 掩码、浮点运算、饱和运算、带 nsw/nuw 标记的加减
+和带 disjoint 标记的或运算不做整数替换。仅选 sub 而没有可替换指令时，构建失败且不生成结果。
+vectorSub 是已替换的向量指令数，计入 sub 总数；为零时不显示。涉及普通读写的函数仍限局部模式。
+拒绝直接使用可伸缩向量、指针向量、超过上限的向量或不支持的元素类型；不支持 volatile/原子访存。
+以实际 IR 类型为准，Swift 源码中的类型可能被编译器拆分；未选函数不受此类型检查限制。
+回归对比的是规范化 IR 函数体和独立客户端输出，不保证每个变换都在最终机器码中保留。

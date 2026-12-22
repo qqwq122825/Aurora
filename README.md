@@ -1,4 +1,4 @@
-# Aurora 0.9.0
+# Aurora 0.10.0
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -11,6 +11,7 @@ Aurora 是独立实现，兼容 [Hikari 的部分函数标记](https://github.co
 ```sh
 ./Aurora.command --version
 ./Aurora.command                     # 编译并运行 Swift 示例
+./Aurora.command --simd              # Swift SIMD、C 向量与范围检查
 ./Aurora.command --clang             # C、C++、Objective-C 回归
 ./Aurora.command --xcode             # Xcode 静态库与独立客户端回归
 ./Aurora.command --audit SingleFunctionAudit
@@ -41,6 +42,17 @@ C 示例：
 ```
 
 `--only` 不做模糊匹配，也不会把选择扩展到其他重载、内联副本或特化版本。目标不存在、不受支持或没有有效变换时，构建会失败。变换可能增加体积和运行时间；不要用它存放密钥或代替权限校验。
+
+## SIMD 单函数示例
+
+```sh
+./Engine/swift-module macosx Lanes SwiftVector Engine/Tests/Lanes.swift --only '$s5Lanes13shiftChannelsys5SIMD4Vys6UInt32VGAG_AGtF'
+./Engine/clang-module macosx CVector Engine/Tests/Lanes.c --only pixel --ir
+```
+
+输出中 `vectorSub` 是 `sub` 总数里的向量指令数，不是通道数或性能评分。
+支持 2–16 个通道、总宽度不超过 128 位的固定向量。向量整数运算只处理无溢出约束的普通运算；
+浮点、比较掩码、饱和运算保持原语义。详细范围和[逐函数示例](Engine/Tests/Lanes.rules)见[说明](先读我.txt)。
 
 ## Objective-C 方法与逐函数规则
 
