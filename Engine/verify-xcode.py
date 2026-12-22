@@ -162,6 +162,60 @@ def legacy_consumer(src, tmp):
         print('xcode: legacy ' + config + ' ' + result.strip())
 
 
+def arc_consumer(src, tmp, udid):
+    """The target uses ARC even for the plain build and marker discovery."""
+    project = src / 'Xcode/AuroraSample.xcodeproj'
+    products = tmp / 'ARC Products'
+    tests = src / 'Engine/Tests'
+    original = (tests / 'ArcMeter.m').read_bytes()
+    expected = 'arc inputs=65536 mismatch=0 neighbor=ok weak=nil releases=16'
+    for sdk, target in [('macosx', HOST + '-apple-macosx13.0'),
+                        ('iphonesimulator', HOST + '-apple-ios16.0-simulator'),
+                        ('iphoneos', 'arm64-apple-ios16.0')]:
+        suffix = '' if sdk == 'macosx' else '-' + sdk
+        base = ['xcodebuild', '-project', project, '-target', 'AuroraARC', '-sdk', sdk,
+                'CODE_SIGNING_ALLOWED=NO', 'ARCHS=' + target.split('-')[0],
+                'SYMROOT=' + str(products), 'OBJROOT=' + str(tmp / 'ARC Objects')]
+        if os.environ.get('LLVM_ROOT'):
+            base.append('LLVM_ROOT=' + os.environ['LLVM_ROOT'])
+        builds = [('Debug', None), ('Release', 'read')]
+        if sdk == 'macosx':
+            builds.append(('Release', 'offset'))
+        for config, name in builds:
+            settings = ['AURORA_FUNCTION=-[ArcMeter offset:]'] if name == 'offset' else []
+            log = command(*base, '-configuration', config, *settings, 'build')
+            mode = 'only' if name else 'plain'
+            require('hikari-methods: calls=3 flags=2 mode=' + mode in log, log[-1800:])
+            events = [s for s in log.splitlines() if s.startswith('Aurora ') and ' source=' in s]
+            if name:
+                require(len(events) == 1 and '-[ArcMeter ' + name + ':]' in events[0] and
+                        events[0].endswith('profile=markers source=only'), str(events))
+                print(events[0])
+            else:
+                require(not events, 'unexpected ARC Debug transformation')
+            lib = products / (config + suffix) / 'libAuroraARC.a'
+            require('hikari_' not in command('xcrun', 'nm', '-u', lib), 'unresolved directive')
+            exe = tmp / ('arc-' + sdk)
+            command('xcrun', '--sdk', sdk, 'clang', '-O2', '-target', target, '-fobjc-arc',
+                    tests / 'ArcClient.m', lib, '-framework', 'Foundation', '-o', exe)
+            if sdk == 'macosx':
+                result = command(exe)
+            elif sdk == 'iphonesimulator' and udid:
+                result = command('xcrun', 'simctl', 'spawn', udid, exe)
+            else:
+                print('xcode: ARC', sdk, config, 'link only')
+                continue
+            require(expected in result.splitlines(), result)
+            print('xcode: ARC', sdk, config, result.strip())
+        if sdk == 'macosx':
+            # Changing memory management must invalidate the previous rule result.
+            log = command(*base, '-configuration', 'Release', 'CLANG_ENABLE_OBJC_ARC=NO',
+                          'AURORA_FUNCTION=-[ArcMeter offset:]', 'build', reject=True)
+            require('ArcMeter requires Objective-C ARC' in log, log[-2000:])
+    require((tests / 'ArcMeter.m').read_bytes() == original, 'ARC source changed')
+    print('xcode: ARC selection=2 disabled=rejected source=unchanged')
+
+
 def marker_consumer(src, tmp, udid):
     """Use the distributed target as-is, without rewriting project paths."""
     project = src / 'Xcode/AuroraSample.xcodeproj'
@@ -256,7 +310,7 @@ def check(tmp):
     project = src / 'Xcode/AuroraSample.xcodeproj'
     project.mkdir(parents=True)
     shutil.copytree(ROOT / 'Engine', engine)
-    for rel in ('Xcode/Aurora.xcconfig', 'Xcode/AuroraMarked.xcconfig',
+    for rel in ('Xcode/Aurora.xcconfig', 'Xcode/AuroraMarked.xcconfig', 'Xcode/AuroraARC.xcconfig',
                 'Xcode/AuroraSample.xcodeproj/project.pbxproj'):
         shutil.copy2(ROOT / rel, src / rel)
     products = tmp / 'Build Products'
@@ -355,6 +409,7 @@ def check(tmp):
         restored = build('only', expect=('marked_curve',))
         require(restored == single, 'switching back failed to reproduce the original objects')
         print('xcode: ruleDependency=ok otherMembers=2/2 restored=3/3')
+    arc_consumer(src, tmp, udid)
     marker_consumer(src, tmp, udid)
     boundary_consumer(src, tmp)
     signature_consumer(src, tmp)

@@ -238,7 +238,36 @@ def verify_marker_profiles(tmp):
     print('marker profiles: PASS single=5 linked=4 rejected=6')
 
 
+def verify_arc(tmp):
+    src = tmp / 'ARC source.mm'
+    client = tmp / 'ARC client.mm'
+    src.write_bytes((TESTS / 'ArcMeter.m').read_bytes())
+    client.write_bytes((TESTS / 'ArcClient.m').read_bytes())
+    args = ['--objc-arc', '--hikari-methods', 'sub,nosplit', '--from-markers']
+    report = check(tmp / 'ARC linked', src, '-[ArcMeter read:]', 6, *args,
+                   '--run-client', client, '--foundation',
+                   expected='arc inputs=65536 mismatch=0 neighbor=ok weak=nil releases=16')
+    require(report['objc_arc'] and report['client_arc'] and report['foundation'] and
+            report['hikari_methods']['calls'] == 3, 'ARC flags missing')
+    for mode in ('Plain', 'Only'):
+        deps = subprocess.check_output(['xcrun', 'otool', '-L', tmp / 'ARC linked' / mode / 'Client'])
+        require(b'/Foundation.framework/' in deps, 'Foundation missing from linked client')
+    static = check(tmp / 'ARC static', src, '-[ArcMeter offset:]', 6, *args)
+    require(static['objc_arc'] and not static['client_arc'] and not static['foundation'],
+            'static audit should not link')
+    for source, opts, error in [
+        (src, ['--foundation'], '--foundation requires --run-client'),
+        (src, ['--objc-arc', '--objc-arc'], 'each option only once'),
+        (TESTS / 'Partition.c', ['--objc-arc'], 'require a .m or .mm source'),
+        (TESTS / 'Metrics.swift', ['--foundation'], 'require a .m or .mm source'),
+        (src, ['--hikari-methods', 'sub,nosplit'], 'ArcMeter requires Objective-C ARC'),
+    ]:
+        invoke(tmp / 'bad-arc', '--source', source, '--only', '-[ArcMeter read:]', *opts, error=error)
+    print('arc audit: PASS linked=1 static=1 rejected=5')
+
+
 def verify(tmp):
+    verify_arc(tmp)
     verify_marker_profiles(tmp)
     verify_legacy(tmp)
     test_words()

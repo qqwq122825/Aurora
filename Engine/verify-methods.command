@@ -187,3 +187,41 @@ reject 'no active markers' "$fixture" --hikari-methods "$all" --from-markers --o
 reject 'negative annotation' "$fixture" --hikari-methods "$all" --only '+[Gauge fixed:]'
 [[ $count == 23 ]]
 echo 'exclusions: PASS query=unchanged legacy=ok macro=ok rejected=10'
+
+# Opt-in ARC must reach both the AST overlay and every source compiler.
+for ext in m mm; do
+    src="$tmp/Arc Meter.$ext"
+    cp Tests/ArcMeter.m "$src"
+    options=(--objc-arc --hikari-methods sub,nosplit)
+    ./clang-module macosx "$tmp/arc-scan-$ext" "$src" "${options[@]}" --explain > "$tmp/arc.txt"
+    cmp "$tmp/arc.txt" "$tmp/arc-scan-$ext/Functions.txt"
+    grep -F 'sourceSteps=sub' "$tmp/arc.txt" | grep -Fq -- '-[ArcMeter read:]'
+    for mode in stock plain only; do
+        dir="$tmp/arc-$ext-$mode"
+        if [[ $mode == stock ]]; then
+            mkdir "$dir"
+            xcrun clang -O2 -fobjc-arc -c "$src" -o "$dir/Module.o"
+            args=(-O2 -DREFERENCE)
+        else
+            args=(--plain)
+            if [[ $mode == only ]]; then
+                args=(--only '-[ArcMeter read:]' --from-markers --ir)
+            fi
+            ./clang-module macosx "$dir" "$src" "${options[@]}" "${args[@]}" > "$tmp/arc.log"
+            if [[ $mode == only ]]; then
+                [[ $(grep -c '^Aurora ' "$dir/Aurora.log") == 1 ]]
+                grep -q 'ArcMeter read:.*profile=markers source=only' "$dir/Aurora.log"
+            fi
+            args=(-O2)
+        fi
+        xcrun clang -fobjc-arc "${args[@]}" Tests/ArcClient.m "$dir/Module.o" -lc++ -framework Foundation -o "$dir/client"
+        "$dir/client" | tee "$dir/result"
+        grep -qx 'arc inputs=65536 mismatch=0 neighbor=ok weak=nil releases=16' "$dir/result"
+        cmp "$tmp/arc-$ext-stock/result" "$dir/result"
+    done
+    cmp "$src" Tests/ArcMeter.m
+done
+reject 'usage:' Tests/Partition.c --objc-arc
+reject 'usage:' Tests/ArcMeter.m --objc-arc --objc-arc
+reject 'ArcMeter requires Objective-C ARC' Tests/ArcMeter.m --hikari-methods sub,nosplit --plain
+echo 'arc: PASS languages=2 reference=ok plain=ok single=ok rejected=3'

@@ -4,18 +4,19 @@ set -euo pipefail
 export TOOLCHAINS=com.apple.dt.toolchain.XcodeDefault
 root=$(cd "$(dirname "$0")" && pwd -P)
 usage() {
-    echo 'usage: Engine/clang-module SDK NEW_DIRECTORY FILE.{c,cc,cpp,cxx,m,mm} [--caller SYMBOL | --only SYMBOL | --signature TEXT | --before-inline | --explain | --rules FILE | --plain] [--keep-boundary] [--hikari-methods STEPS] [--from-markers] [-mllvm FLAG | -enable-STEP] [-sub_ops=OP+OP] [-split_num=1..10] [-fw_times=1..4] [-fw_prob=0..100] [--ir] [--target ARCH MIN_OS]' >&2
+    echo 'usage: Engine/clang-module SDK NEW_DIRECTORY FILE.{c,cc,cpp,cxx,m,mm} [--caller SYMBOL | --only SYMBOL | --signature TEXT | --before-inline | --explain | --rules FILE | --plain] [--keep-boundary] [--objc-arc] [--hikari-methods STEPS] [--from-markers] [-mllvm FLAG | -enable-STEP] [-sub_ops=OP+OP] [-split_num=1..10] [-fw_times=1..4] [-fw_prob=0..100] [--ir] [--target ARCH MIN_OS]' >&2
     exit 2
 }
 [[ $# -ge 3 ]] || usage
 sdk=$1; out=$2; src=$3; shift 3
-ir=no; selection=annotation; arch=; minOS=; legacy=
+ir=no; selection=annotation; arch=; minOS=; legacy=; arc=no
 unset AURORA_KEEP_BOUNDARY AURORA_SIGNATURE AURORA_CALLER AURORA_ONLY AURORA_SYMBOLS AURORA_RULES_FILE
 source "$root/hikari-options.sh"
 while [[ $# -gt 0 ]]; do
     case $1 in
         -mllvm) [[ $# -gt 1 && $2 != --from-markers ]] || usage; hikari_option "$2"; shift 2;;
         --from-markers|-enable-*|-sub_ops=*|-split_num=*|-fw_times=*|-fw_prob=*) hikari_option "$1"; shift;;
+        --objc-arc) [[ $arc == no ]] || usage; arc=yes; shift;;
         --hikari-methods)
             [[ -z $legacy && -n ${2:-} ]] || usage
             legacy=$2; shift 2;;
@@ -78,8 +79,13 @@ case "$src" in
     *.cc|*.cpp|*.cxx|*.mm) tool=clang++; dialect=-std=c++17;;
     *) usage;;
 esac
+if [[ $arc == yes && $src != *.m && $src != *.mm ]]; then usage; fi
 sys=$(xcrun --sdk "$sdk" --show-sdk-path)
 flags=(-target "$target" -isysroot "$sys" -O2)
+# ARC affects both the AST used to find markers and the emitted source IR.
+# Neither front-end option belongs on the later IR-only compilation.
+backend_flags=("${flags[@]}")
+if [[ $arc == yes ]]; then flags+=(-fobjc-arc); fi
 work=$(mktemp -d "$(dirname "$out")/.aurora-clang.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 prepare_methods() {
@@ -102,7 +108,6 @@ llvm=${LLVM_ROOT:-/opt/homebrew/opt/llvm@21}
 [[ -x "$llvm/bin/llvm-config" && "$("$llvm/bin/llvm-config" --version)" == 21.* ]] || {
     echo 'LLVM_ROOT 必须指向 LLVM 21。' >&2; exit 2; }
 compiler="$llvm/bin/$tool"
-backend_flags=("${flags[@]}")
 if [[ $selection == explain ]]; then
     # Keep stdout identical to Functions.txt when normalizing legacy input.
     prepare_methods "$compiler" >&2

@@ -1,4 +1,4 @@
-AURORA   /   Swift + LLVM 21   ·   0.24.0
+AURORA   /   Swift + LLVM 21   ·   0.25.0
 适用于 macOS 的源码预览，独立实现，不是 Hikari 的完整移植版。
 
 01  只处理一个函数（推荐）
@@ -170,6 +170,8 @@ import AuroraScene。不应同时链接示例源码与同名二进制模块。�
 同工程另有 AuroraMarked 目标：Release 用 AuroraMarked.xcconfig 的 AURORA_FROM_MARKERS = YES，
 只按所选函数自己的源码标记编译。默认选择 Products.c 中的 weighted，也可把 AURORA_FUNCTION 改为 update。
 不与手动步骤或参数覆盖共同使用。该设置只能用于 only 或 signature；其他模式使用 NO。
+AuroraARC 目标示范 Foundation 实例方法。两种配置均启用 ARC，Release 默认只选择 -[ArcMeter read:]。
+命令行编译 .m / .mm 文件可加 --objc-arc；使用 --audit --run-client 时可另加 --foundation 链接 Foundation。
 完整接入步骤、输出路径和限制见 Xcode/README.md。
 
 10  定长 SIMD

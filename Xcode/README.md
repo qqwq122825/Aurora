@@ -50,6 +50,19 @@ xcodebuild -project Xcode/AuroraSample.xcodeproj -target AuroraMarked \
 - 不设置或使用 `NO` 保留原有行为。切换到 `plain`、`rules`、`annotations` 或 `caller` 时需同时关闭该开关。
 - 在原来的 `AuroraSample` 目标中，`marked_curve` 含 `fw` 标记，与禁止新增函数的单选模式冲突。请勿对它启用此设置。失败后不要把上次生成的库当成这次的结果。
 
+## AuroraARC
+
+该目标生成 `libAuroraARC.a`。它只编译 [ArcMeter.m](../Engine/Tests/ArcMeter.m)，两种配置都开启 `CLANG_ENABLE_OBJC_ARC = YES` 并保留 `sub,nosplit` 作为方法标记。Debug 使用 Apple Clang，不启用变换。Release 按 [AuroraARC.xcconfig](AuroraARC.xcconfig) 只选择 `-[ArcMeter read:]`。
+
+```sh
+xcodebuild -project Xcode/AuroraSample.xcodeproj -target AuroraARC \
+  -configuration Release -sdk macosx ARCHS="$(uname -m)" build
+```
+
+在同一条命令中加上 `'AURORA_FUNCTION=-[ArcMeter offset:]'` 可改选另一个实例方法。链接此样例的客户端需启用 ARC 并链接 Foundation。`./Aurora.command --xcode` 会检查两个选择和客户端释放行为，另会确认对该样例关闭 ARC 会导致构建失败。此时不要使用之前生成的库。
+
+在自己的 .m 和 .mm 规则中，`CLANG_ENABLE_OBJC_ARC` 为 YES 时，ARC 会同时用于标记扫描和实际编译。NO 或未设置时不启用；C 和 C++ 输入不受影响。不支持用单文件编译参数覆盖目标设置。
+
 ## 可选：避免指定的小函数被内联
 
 在 Release 配置设 `AURORA_KEEP_BOUNDARY = YES`，搭配 only、signature 或单个有效的 annotations 目标。例如在隔离的工程副本中将规则与输入文件从 Curve.c 改为 Boundary.c，设置 `AURORA_MODE = only`、`AURORA_FUNCTION = weighted` 和 `AURORA_PASSES = sub`。日志应出现 `Aurora boundary weighted directCalls=1`。默认示例 marked_curve 由库外的客户端调用，不要为它开启此选项。Debug 保持关闭。
@@ -72,8 +85,8 @@ xcodebuild -project Xcode/AuroraSample.xcodeproj -target AuroraMarked \
 ## 限制和回归
 
 面向能独立编译的 C17、C++17、Objective-C 或 Objective-C++ 文件。Clang 驱动只接收平台、
-架构、最低系统版本和选择配置；匹配文件固定使用引擎头文件目录、SDK 和 -O2
-（plain 的 Debug 使用 -O0 -g）。不自动继承其他搜索路径、宏、ARC、PCH、模块、LTO、
+架构、最低系统版本、Objective-C ARC 和选择配置；匹配文件固定使用引擎头文件目录、SDK 和 -O2
+（plain 的 Debug 使用 -O0 -g）。不自动继承其他搜索路径、宏、PCH、模块、LTO、
 自定义 SDK 或其他目标选项；有额外单文件参数时拒绝处理。不要直接套用到依赖这些选项的文件。
 同一目标里须保证匹配文件的基本名唯一。验证过的示例为 Apple Silicon、macOS 13+、iOS 16+。
 

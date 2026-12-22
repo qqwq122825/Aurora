@@ -17,6 +17,15 @@ case ${PLATFORM_NAME:-} in
 esac
 [[ -z ${OTHER_INPUT_FILE_FLAGS:-} ]] || fail 'per-file flags are not supported'
 args=(--target "$CURRENT_ARCH" "$min")
+# Follow the target's memory management mode for Objective-C sources only.
+case "$INPUT_FILE_PATH" in
+    *.m|*.mm)
+        case ${CLANG_ENABLE_OBJC_ARC:-NO} in
+            YES) args+=(--objc-arc);;
+            NO) ;;
+            *) fail 'CLANG_ENABLE_OBJC_ARC must be YES or NO';;
+        esac;;
+esac
 if [[ -n ${AURORA_HIKARI_METHODS:-} ]]; then
     args+=(--hikari-methods "$AURORA_HIKARI_METHODS")
 fi

@@ -1,4 +1,4 @@
-# Aurora 0.24.0
+# Aurora 0.25.0
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -293,6 +293,24 @@ fw,fw_times=1 neighbor
 这里的标记清单是对文件中保留名称的声明，不是要应用到每个函数的步骤。
 去掉 `--only` 后按各方法的标记选择。仅当这些名字确实是编译指令时使用此选项；
 不能用它区分签名完全相同的外部业务函数。更多限制见[先读我第 11 节](先读我.txt)。
+
+### 在启用 ARC 的文件中只选一个实例方法
+
+[ArcMeter.m](Engine/Tests/ArcMeter.m) 使用 Foundation 和弱引用，两个实例方法都带旧式标记。下面只选择 `-[ArcMeter read:]`。查询、解析旧式标记、编译源码都启用 ARC，测试客户端只编译一次。
+
+```sh
+./Engine/clang-module macosx MeterScan Engine/Tests/ArcMeter.m \
+  --objc-arc --hikari-methods sub,nosplit --explain
+./Aurora.command --audit MeterCheck --source Engine/Tests/ArcMeter.m \
+  --objc-arc --hikari-methods sub,nosplit --only '-[ArcMeter read:]' \
+  --from-markers --foundation --run-client Engine/Tests/ArcClient.m
+./Aurora.command --review MeterCheck
+```
+
+- 只查静态库时删去 `--foundation --run-client Engine/Tests/ArcClient.m`。单独生成目标文件时，将第一条命令的输出目录换成新目录，把 `--explain` 换成 `--only '-[ArcMeter read:]' --from-markers`。
+- `--objc-arc` 只用于 .m / .mm 源文件；对照时同样用于 .m / .mm 客户端，不传给 C 或 C++ 客户端。旧式手动引用计数文件不要启用此选项。`--foundation` 只控制显式客户端链接，不推断其他框架。
+- [测试客户端](Engine/Tests/ArcClient.m) 同时检查两个方法的返回值、弱引用是否清零以及释放次数。报告中的 `objc_arc`、`client_arc`、`foundation` 分别对应源码、客户端和链接阶段。ARC 不会放宽目标选择条件；初始化、对象释放和消息发送不会因此成为支持的数值变换。
+- Xcode 可直接选择 [AuroraARC 目标](Xcode/README.md#auroraarc)，无需手动改工程。只对自己信任的源码执行客户端测试。
 
 ### 迁移前检查方法和禁用标记
 

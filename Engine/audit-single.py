@@ -20,6 +20,7 @@ from instruction_review import TARGET, review
 DEMO = '$s11AuroraScene12PreviewCurveV5levelys5UInt8Vs6UInt16VF'
 CXX = {'.cc', '.cpp', '.cxx', '.mm'}
 CLANG = CXX | {'.c', '.m'}
+OBJC = {'.m', '.mm'}
 
 
 def require(test, why):
@@ -42,6 +43,10 @@ def options():
     p.add_argument('--from-markers', action='store_true',
                    help='apply only the selected Clang definition’s own active annotations')
     p.add_argument('--keep-boundary', action='store_true', help='preserve one directly called Clang definition before optimization')
+    p.add_argument('--objc-arc', action='store_true',
+                   help='enable ARC for an Objective-C source and any Objective-C client')
+    p.add_argument('--foundation', action='store_true',
+                   help='link Foundation for an Objective-C source with --run-client')
     p.add_argument('--hikari-methods', metavar='STEPS',
                    help='reserve legacy marker names in one Objective-C or Objective-C++ file')
     p.add_argument('--module', help='required module name for Swift')
@@ -73,10 +78,14 @@ def options():
     if args.from_markers and (args.swift or any(x is not None for x in
                                                  (args.passes, args.sub_ops, args.split_num))):
         p.error('--from-markers requires a C-family source without step overrides')
+    if (args.objc_arc or args.foundation) and (args.swift or args.source.suffix not in OBJC):
+        p.error('--objc-arc and --foundation require a .m or .mm source')
+    if args.foundation and not args.run_client:
+        p.error('--foundation requires --run-client')
     args.direct_calls = None
     args.legacy = None
     if args.hikari_methods is not None:
-        if not args.hikari_methods or args.swift or args.source.suffix not in {'.m', '.mm'}:
+        if not args.hikari_methods or args.swift or args.source.suffix not in OBJC:
             p.error('--hikari-methods requires a nonempty list and a .m or .mm file')
         if not args.only or not args.only.startswith(('+[', '-[')) or not args.only.endswith(']'):
             p.error('--hikari-methods requires --only with one exact Objective-C method')
@@ -96,6 +105,7 @@ def options():
             p.error('client must be a source file from the same language family')
         if args.source == args.run_client or args.source in args.run_client.parents:
             p.error('keep the client separate from the source module')
+    args.client_arc = bool(args.objc_arc and args.run_client and args.run_client.suffix in OBJC)
     if args.sub_ops is not None:
         ops = args.sub_ops.split('+')
         if len(ops) != len(set(ops)) or not set(ops) <= {'add', 'sub', 'mul', 'and', 'or', 'xor'}:
@@ -214,6 +224,8 @@ def clang_source(path):
 def compile_clang_ir(args, build, sdk, run, flags, front):
     compiler, dialect = clang_source(args.source)
     command = [TOOLS/compiler, dialect, '-target', TARGET, '-isysroot', sdk, '-O2', '-I', HERE]
+    if args.objc_arc:
+        command.append('-fobjc-arc')
 
     def emit(*overlay):
         run(*command, *flags, *overlay, '-emit-llvm', '-S', args.source,
@@ -307,11 +319,14 @@ def link_command(args, build, sdk, run):
         run(*flags, '-swift-version', '6', *mode, '-I', build/'interface', '-c', path, '-o', obj)
         return [*flags, obj]
     compiler, dialect = clang_source(path)
-    run('xcrun', compiler, dialect, '-target', TARGET, '-isysroot', sdk, '-O2',
+    client_flags = ['-fobjc-arc'] if args.client_arc else []
+    run('xcrun', compiler, dialect, '-target', TARGET, '-isysroot', sdk, '-O2', *client_flags,
         '-I', HERE, '-c', path, '-o', obj)
     suffixes = {path.suffix, args.source.suffix}
     driver = 'clang++' if suffixes & CXX else 'clang'
-    libs = ['-lobjc'] if suffixes & {'.m', '.mm'} else []
+    libs = ['-lobjc'] if suffixes & OBJC else []
+    if args.foundation:
+        libs.extend(['-framework', 'Foundation'])
     return ['xcrun', driver, '-target', TARGET, '-isysroot', sdk, obj, *libs]
 
 
@@ -343,6 +358,7 @@ def audit(args, out):
     before, after, stats = build_ir(args, build, sdk, run)
     report = dict(schema=1, demo=args.demo, symbol=args.only, signature=args.signature, defined=len(before), changed=[args.only], stats=stats,
                   keep_boundary=args.keep_boundary, direct_calls=args.direct_calls,
+                  objc_arc=args.objc_arc, client_arc=args.client_arc, foundation=args.foundation,
                   hikari_methods=args.legacy, from_markers=args.from_markers,
                   target=TARGET, module=args.module, passes=args.passes, sub_ops=args.sub_ops, split_num=args.split_num,
                   ir_sha256={label: sha(defs[args.only].encode()) for label, defs in
@@ -413,7 +429,7 @@ def render(out, report):
     plain, only = report['builds'].values()
     comparison = report['comparison']
     heading = '相同' if comparison['archive']['target_equal'] else '不同'
-    md = ['# Aurora 0.24.0 · 单函数静态对照', '',
+    md = ['# Aurora 0.25.0 · 单函数静态对照', '',
           f'**静态库中目标符号的指令字节{heading}。** 统一使用同一份优化后的 IR 和同一后端。',
           f'共 {report["defined"]} 个原始函数定义，只有指定函数的 IR 发生变化，未增删函数。', '',
           '~~~text', *([report['signature']] if report['signature'] else []), report['symbol'], report['stats'].strip(), '~~~', '',
@@ -428,6 +444,12 @@ def render(out, report):
             md.append('|%s|%s|%d|%d|%d|%d|%d|%d|' % (title, kind, m['instructions'], m['bytes'],
                       m['branches'], m['conditional'], m['backward'], m['indirect']))
     md += ['', '## 对照与限制', '', '- 以 __text 的末地址为上限，不计入相邻的链接器桩。']
+    if report['objc_arc']:
+        md.append('- 目标源码启用 Objective-C ARC；两组从同一份 IR 构建。')
+    if report['client_arc']:
+        md.append('- 客户端也启用 ARC，只编译一次。')
+    if report['foundation']:
+        md.append('- 两组客户端均显式链接 Foundation。')
     if report['from_markers']:
         md.append('- 仅采用所选定义的有效源码标记和局部参数，否定标记优先。没有套用默认步骤。')
     if report['hikari_methods']:

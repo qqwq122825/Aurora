@@ -1,0 +1,5 @@
+// Release: use one method's own markers. ARC and the reserved declarations
+// belong to both configurations and are set on the AuroraARC target.
+AURORA_MODE = only
+AURORA_FUNCTION = -[ArcMeter read:]
+AURORA_FROM_MARKERS = YES
