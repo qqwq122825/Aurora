@@ -69,6 +69,45 @@ def caller_consumer(src, tmp):
         pbx.write_text(original)
 
 
+def single_marked_consumer(src, tmp):
+    # Redirect the sample rule only in the disposable project. A second active
+    # overload must stop an incremental rebuild, not silently broaden selection.
+    project = src / 'Xcode/AuroraSample.xcodeproj'
+    pbx = project / 'project.pbxproj'
+    original = pbx.read_text()
+    fixture = src / 'Engine/Tests/SingleMarked.cpp'
+    code = fixture.read_text()
+    products = tmp / 'Single Products'
+    args = ['xcodebuild', '-project', project, '-target', 'AuroraSample',
+            '-sdk', 'macosx', '-configuration', 'Release', 'ARCHS=' + HOST,
+            'SYMROOT=' + str(products), 'OBJROOT=' + str(tmp / 'Single Objects'),
+            'CODE_SIGNING_ALLOWED=NO', 'AURORA_MODE=single-marked', 'AURORA_FUNCTION=']
+    if os.environ.get('LLVM_ROOT'):
+        args.append('LLVM_ROOT=' + os.environ['LLVM_ROOT'])
+    try:
+        pbx.write_text(original.replace('*/Curve.c', '*/SingleMarked.cpp')
+                       .replace('Pair.cpp', 'SingleMarked.cpp'))
+        log = command(*args, 'build')
+        events = [s for s in log.splitlines() if s.startswith('Aurora ') and ' source=' in s]
+        require(len(events) == 1 and events[0].startswith('Aurora _ZN5Meter8weightedEjj ') and
+                events[0].endswith('selection=single-marked profile=markers source=only'), str(events))
+        lib = products / 'Release/libAuroraSample.a'
+        exe = tmp / 'guard-client'
+        command('xcrun', '--sdk', 'macosx', 'clang', '-O2', '-target', HOST + '-apple-macosx13.0',
+                src / 'Engine/Tests/BoundaryClient.c', lib, '-lc++', '-lobjc', '-o', exe)
+        require(command(exe).strip() == 'boundary inputs=65536 mismatch=0 neighbor=ok',
+                'wrong guarded client output')
+        before = lib.read_bytes()
+        fixture.write_text(code.replace('__annotate__("nosub"), ', ''))
+        log = command(*args, 'build', reject=True)
+        require('multiple active definitions' in log and
+                (not lib.exists() or lib.read_bytes() == before), 'ambiguous build published')
+        print('xcode: single-marked overload=ok ambiguous=rejected')
+    finally:
+        fixture.write_text(code)
+        pbx.write_text(original)
+
+
 def signature_consumer(src, tmp):
     # Exercise the real build rule, with spaces and punctuation in the setting.
     project = src / 'Xcode/AuroraSample.xcodeproj'
@@ -412,6 +451,7 @@ def check(tmp):
     arc_consumer(src, tmp, udid)
     marker_consumer(src, tmp, udid)
     boundary_consumer(src, tmp)
+    single_marked_consumer(src, tmp)
     signature_consumer(src, tmp)
     caller_consumer(src, tmp)
     legacy_consumer(src, tmp)

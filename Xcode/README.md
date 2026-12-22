@@ -25,11 +25,14 @@ Debug 使用 Apple Clang，不依赖 Homebrew LLVM。Release 需要完整 Xcode 
 | signature | 对 C++ 源文件按完整签名选择一个重载。将规则匹配到 `*/Overloads.cpp` 时可设 `AURORA_FUNCTION = Meter::scale(unsigned int, unsigned int)`。默认的 Curve.c 不适用。 |
 | caller | 只包装 `AURORA_FUNCTION` 的直接数值叶调用。允许新增内部函数。示例：规则匹配 `Forward.c` 时指定 `project`，可设 `AURORA_FW_TIMES = 2`。默认的 `Curve.c` 不含可包装的调用。 |
 | rules | 读取 `AURORA_RULES` 所指的[规则文件](../Engine/Tests/Curve.rules)，一行一个函数。 |
+| single-marked | 仅在一个定义的源码标记有效时构建。清空 `AURORA_FUNCTION`，关闭 `AURORA_FROM_MARKERS`。不接受全局步骤或参数覆盖。 |
 | annotations | 仅使用源文件中的显式标记。 |
 
 日志应出现 `Aurora rule: Curve.c mode=only` 与 `Aurora marked_curve ... source=only`。
 如果改成 `AURORA_FUNCTION = original_curve`，默认步骤与其 `nosub` 标记冲突，构建应失败。
 这时 Products 中可能保留上一次成功构建的文件，不能把它当作本次的结果。
+
+如果要求“同一个文件里再出现第二个有效目标就报错”，请使用 `single-marked`，不要使用 `annotations`。例如把自定义规则匹配到 [SingleMarked.cpp](../Engine/Tests/SingleMarked.cpp)，只会选择二元重载。去掉一元重载的 `nosub` 后，增量构建也应失败。检查当前构建的退出状态，不能只看 Products 目录里是否有旧库。
 
 ## 直接试用源码标记：AuroraMarked
 

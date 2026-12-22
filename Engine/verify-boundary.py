@@ -65,12 +65,15 @@ def verify(root):
         for case, source, opts, target in [
             ('only', C, ['--only', 'weighted', '-enable-subobf'], 'weighted'),
             ('annotation', MARKED, [], 'weighted'),
+            ('single-marked', MARKED, ['--single-marked'], 'weighted'),
             ('signature', CPP, ['--signature', SIGNATURE, '-enable-subobf'], MANGLED)
         ]:
             out = folder/case
             log = run(*tool, out, source, '--keep-boundary', '--ir', *opts)
             require('Aurora boundary ' + target + ' directCalls=1' in log and
                     log.count(' source=') == 1, 'missing or extra target')
+            if case == 'single-marked':
+                require('selection=single-marked profile=markers source=only' in log, log)
             text = (out/'Module.ll').read_text()
             names = set(re.findall(r'^define .*?@([^(]+)\(', text, re.M))
             require(names == {'display', 'neighbor', target}, 'unrelated helper retained')
@@ -99,6 +102,42 @@ def verify(root):
         run('./clang-module', 'macosx', bad, src, '--keep-boundary', *args, reject=bad, error=error)
         count += 1
 
+    # Guarded selection must not pick a winner after an active marker disappears.
+    drift = root/'drift.c'
+    drift.write_text('''__attribute__((noinline)) unsigned current(unsigned x) {
+  (void)__builtin_annotation(0, "aurora:sub");
+  if ((x & 7u) > 9u) (void)__builtin_annotation(0, "aurora:split");
+  return x+3;
+}
+''')
+    disabled = root/'disabled.c'
+    disabled.write_text(marked.replace('"sub"', '"nosub"'))
+    for source, opts, error in [
+        (C, [], 'no recognized function markers'),
+        (disabled, [], 'no active definition'),
+        (TESTS/'Partition.c', [], 'multiple active definitions'),
+        (TESTS/'Partition.c', ['--keep-boundary'], 'multiple active definitions'),
+        (TESTS/'Curve.c', [], 'without fw or wrap'),
+        (drift, [], 'definition or profile changed'),
+        (MARKED, ['--only', 'weighted'], 'usage:'),
+        (MARKED, ['--from-markers'], 'no other selector'),
+        (MARKED, ['-enable-subobf'], 'no other selector'),
+        (MARKED, ['--single-marked'], 'usage:'),
+    ]:
+        run('./clang-module', 'macosx', bad, source, '--single-marked', *opts, reject=bad, error=error)
+    # Pre-existing IR has no pre-optimization snapshot. Apply the same count
+    # and compare with the exact-symbol selector on one identical input.
+    for source, name in [('SingleMarked.cpp', 'one'), ('Partition.c', 'many')]:
+        run('./clang-module', 'macosx', root/name, TESTS/source, '--explain')
+    ir = root/'one/Module.ll'
+    single_log = run('./aurora', ir, root/'one.ll', '--single-marked')
+    require('selection=single-marked profile=markers source=only' in single_log, single_log)
+    run('./aurora', ir, root/'exact.ll', '--from-markers', '--only', '_ZN5Meter8weightedEjj')
+    require((root/'one.ll').read_bytes() == (root/'exact.ll').read_bytes(), 'different exact IR')
+    bad_ir = root/'bad.ll'
+    run('./aurora', root/'many/Module.ll', bad_ir, '--single-marked',
+        reject=bad_ir, error='multiple active definitions')
+    print('single-marked: PASS guarded=3 exactIR=ok rejected=11')
     single = ['--only', 'weighted', '-enable-subobf']
     reject(base, 'one exact defined IR symbol', '--only', 'absent')
     reject(base, 'no direct caller before optimization', '--only', 'display')
@@ -126,7 +165,7 @@ def verify(root):
         for info in data['builds'].values():
             require(info['stdout'] == RESULT and len(info['executable']['incoming']['bl']) == 1,
                     'linked call or client result missing')
-    print(f'PASS boundary: sdk=3 cases=9 runs={live} rejected={count} noPartialOutput=ok')
+    print(f'PASS boundary: sdk=3 cases=12 runs={live} rejected={count} noPartialOutput=ok')
 
 
 if __name__ == '__main__':

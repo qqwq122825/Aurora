@@ -1,4 +1,4 @@
-AURORA   /   Swift + LLVM 21   ·   0.25.0
+AURORA   /   Swift + LLVM 21   ·   0.26.0
 适用于 macOS 的源码预览，独立实现，不是 Hikari 的完整移植版。
 
 01  只处理一个函数（推荐）
@@ -20,6 +20,11 @@ Plain/ 和 Only/ 分别保存静态库、链接后的独立客户端和目标函
 选定函数已有 no 标记时，冲突会导致构建失败。其他函数的正标记不会扩大选择。
 Swift 优化可能内联或特化；本例只给目标函数标记 @inline(never) 以保留可独立测试的边界。
 不要假定对一个符号的修改会覆盖代码中所有等价表达式。
+
+C 系列源码也可使用 --single-marked，不写函数名。只计算扣除否定项后仍有效的定义。
+例如：./Engine/clang-module macosx OneOverload Engine/Tests/SingleMarked.cpp --single-marked --ir
+优化前后都必须恰好有一个且为同一目标。两个目标都有效时请改用 --only 名称 --from-markers。
+已有 IR 只能检查当前状态。不能和其他选择方式、手动步骤或参数覆盖混用。该模式不启用下述默认组合。
 
 纯数值函数默认采用 sub,split,ssa。ssa 模式重建控制流后用支配树和内存提升恢复
 静态单赋值形式，并拒绝遗留的临时分配指令。它与 fla 互斥。--only 不允许 wrap 或 fw。

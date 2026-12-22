@@ -266,7 +266,38 @@ def verify_arc(tmp):
     print('arc audit: PASS linked=1 static=1 rejected=5')
 
 
+def verify_single_marked(tmp):
+    legacy = 'sub,nosub,split,nosplit,nofla,nofw,nobcf,nofco,noindibr,nostrenc'
+    for name, symbol, options, client in [
+        ('SingleMarked.cpp', '_ZN5Meter8weightedEjj', [], 'BoundaryClient.c'),
+        ('BoundaryMarked.c', 'weighted', ['--keep-boundary'], 'BoundaryClient.c'),
+        ('Exclusions.m', '+[Gauge read:]', ['--hikari-methods', legacy], 'ExclusionsClient.c'),
+    ]:
+        folder = tmp / ('guard-' + name)
+        original = digest(TESTS/name)
+        report = invoke(folder, '--source', TESTS/name, '--single-marked', *options,
+                        '--run-client', TESTS/client)
+        require(report['single_marked'] and report['from_markers'] and report['symbol'] == symbol
+                and report['changed'] == [symbol] and report['runtime'] == 'matched'
+                and 'selection=single-marked profile=markers source=only' in report['stats']
+                and 'mismatch=0' in report['builds']['Only']['stdout'], report['stats'])
+        require(digest(TESTS/name) == original, 'changed source')
+        if report['keep_boundary']:
+            require(report['direct_calls'] == 1, 'lost caller')
+        review_report(folder, report['instruction_review'])
+    for src, opts, error in [
+        ('Partition.c', [], 'multiple active definitions'),
+        ('SingleMarked.cpp', ['--only', 'display'], 'not allowed with argument'),
+        ('SingleMarked.cpp', ['--from-markers'], 'already reads source markers'),
+        ('SingleMarked.cpp', ['--passes', 'sub'], 'without step overrides'),
+        ('Metrics.swift', ['--module', 'Palette'], 'C-family source'),
+    ]:
+        invoke(tmp/'bad-single', '--source', TESTS/src, '--single-marked', *opts, error=error)
+    print('single-marked audit: PASS linked=3 rejected=5')
+
+
 def verify(tmp):
+    verify_single_marked(tmp)
     verify_arc(tmp)
     verify_marker_profiles(tmp)
     verify_legacy(tmp)

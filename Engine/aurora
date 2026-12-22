@@ -17,7 +17,7 @@ if [[ $# -eq 2 && $1 == --build ]]; then
     build "$2"
     exit
 fi
-unset AURORA_FROM_MARKERS AURORA_SIGNATURE AURORA_CALLER AURORA_ONLY AURORA_QUERY AURORA_SYMBOLS AURORA_RULES_FILE AURORA_ANNOTATIONS AURORA_CLANG_ANNOTATIONS
+unset AURORA_SINGLE_MARKED AURORA_FROM_MARKERS AURORA_SIGNATURE AURORA_CALLER AURORA_ONLY AURORA_QUERY AURORA_SYMBOLS AURORA_RULES_FILE AURORA_ANNOTATIONS AURORA_CLANG_ANNOTATIONS
 if [[ $# -eq 2 && ( $1 == --list || $1 == --explain || $1 == --before-inline ) ]]; then
     work=$(mktemp -d "${TMPDIR:-/tmp}/aurora.XXXXXXXX")
     trap 'rm -rf "$work"' EXIT
@@ -27,7 +27,7 @@ if [[ $# -eq 2 && ( $1 == --list || $1 == --explain || $1 == --before-inline ) ]
     exit
 fi
 usage() {
-    echo 'usage: Engine/aurora INPUT.ll NEW.ll [--from-markers] [-mllvm FLAG | -enable-STEP] [-sub_ops=OP+OP] [-split_num=1..10] [-fw_times=1..4] [-fw_prob=0..100] {SYMBOL [SYMBOL ...] | --rules FILE | --annotations | --caller SYMBOL | --only SYMBOL | --signature TEXT}' >&2; exit 2
+    echo 'usage: Engine/aurora INPUT.ll NEW.ll [--from-markers] [-mllvm FLAG | -enable-STEP] [-sub_ops=OP+OP] [-split_num=1..10] [-fw_times=1..4] [-fw_prob=0..100] {SYMBOL [SYMBOL ...] | --rules FILE | --annotations | --single-marked | --caller SYMBOL | --only SYMBOL | --signature TEXT}' >&2; exit 2
 }
 [[ $# -ge 3 ]] || usage
 src=$1; dst=$2; shift 2
@@ -45,11 +45,14 @@ if [[ $# == 3 && ( $1 == --only || $1 == --signature ) && $3 == --from-markers ]
     set -- "$1" "$2"
 fi
 case $1 in
+    --single-marked) hikari_select single-marked;;
     --only|--signature) hikari_select only;;
     --caller) hikari_select caller;;
     *) hikari_select other;;
 esac
-if [[ $1 == --caller ]]; then
+if [[ $1 == --single-marked ]]; then
+    [[ $# == 1 ]] || usage
+elif [[ $1 == --caller ]]; then
     [[ $# == 2 && -n ${2:-} && $2 != *$'\n'* ]] || usage
     export AURORA_CALLER="$2"
 elif [[ $1 == --signature ]]; then

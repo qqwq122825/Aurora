@@ -4,7 +4,7 @@ set -euo pipefail
 export TOOLCHAINS=com.apple.dt.toolchain.XcodeDefault
 root=$(cd "$(dirname "$0")" && pwd -P)
 usage() {
-    echo 'usage: Engine/clang-module SDK NEW_DIRECTORY FILE.{c,cc,cpp,cxx,m,mm} [--caller SYMBOL | --only SYMBOL | --signature TEXT | --before-inline | --explain | --rules FILE | --plain] [--keep-boundary] [--objc-arc] [--hikari-methods STEPS] [--from-markers] [-mllvm FLAG | -enable-STEP] [-sub_ops=OP+OP] [-split_num=1..10] [-fw_times=1..4] [-fw_prob=0..100] [--ir] [--target ARCH MIN_OS]' >&2
+    echo 'usage: Engine/clang-module SDK NEW_DIRECTORY FILE.{c,cc,cpp,cxx,m,mm} [--single-marked | --caller SYMBOL | --only SYMBOL | --signature TEXT | --before-inline | --explain | --rules FILE | --plain] [--keep-boundary] [--objc-arc] [--hikari-methods STEPS] [--from-markers] [-mllvm FLAG | -enable-STEP] [-sub_ops=OP+OP] [-split_num=1..10] [-fw_times=1..4] [-fw_prob=0..100] [--ir] [--target ARCH MIN_OS]' >&2
     exit 2
 }
 [[ $# -ge 3 ]] || usage
@@ -49,6 +49,9 @@ while [[ $# -gt 0 ]]; do
         --signature)
             [[ $selection == annotation && -n ${2:-} && $2 != *$'\n'* ]] || usage
             export AURORA_SIGNATURE=$2; selection=only; shift 2;;
+        --single-marked)
+            [[ $selection == annotation ]] || usage
+            selection=single-marked; shift;;
         --only)
             [[ $selection == annotation && -n ${2:-} && $2 != *$'\n'* ]] || usage
             export AURORA_ONLY=$2; selection=only; shift 2;;
@@ -56,6 +59,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 hikari_select "$selection"
+if [[ $selection == single-marked ]]; then selection=only; fi
 if [[ -n ${AURORA_KEEP_BOUNDARY:-} ]]; then
     [[ $selection == only || $selection == annotation ]] || usage
 fi

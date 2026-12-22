@@ -1,6 +1,7 @@
-// Aurora 0.25.0: bounded numeric pipelines and local integer arithmetic edits.
+// Aurora 0.26.0: bounded numeric pipelines and local integer arithmetic edits.
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Constants.h"
@@ -10,6 +11,7 @@
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/NoFolder.h"
 #include "llvm/IR/Operator.h"
+#include "llvm/IR/ValueHandle.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Passes/PassPlugin.h"
@@ -1193,11 +1195,69 @@ bool hasExplicitTarget() {
   return std::getenv("AURORA_SIGNATURE") || std::getenv("AURORA_ONLY");
 }
 
+// A guarded selection counts definitions after local vetoes, not annotation
+// records. Never break a tie using eligibility or optimization order.
+Function *singleMarked(Module &M, SourceMap &Flags, SmallVectorImpl<Plan> &Work) {
+  auto fail = [&](StringRef Why) -> Function * {
+    M.getContext().emitError(Twine("Aurora --single-marked: ") + Why);
+    return nullptr;
+  };
+  if (hasExplicitTarget() || std::getenv("AURORA_FROM_MARKERS") ||
+      std::getenv("AURORA_RULES_FILE") || std::getenv("AURORA_CALLER") ||
+      std::getenv("AURORA_SYMBOLS") || std::getenv("AURORA_ANNOTATIONS") ||
+      std::getenv("AURORA_PASSES") || std::getenv("AURORA_SUB_OPS") ||
+      std::getenv("AURORA_SPLIT_NUM") || std::getenv("AURORA_FW_TIMES") ||
+      std::getenv("AURORA_FW_PROB"))
+    return fail("cannot combine with other selectors or step overrides");
+  if (!readAnnotations(M, Flags, AnnotationMode::Automatic))
+    return nullptr;
+  Function *Chosen = nullptr;
+  for (auto &Entry : Flags) {
+    const auto &S = Entry.second;
+    if (!(S.Enable & ~S.Disable))
+      continue;
+    if (Chosen)
+      return fail("multiple active definitions; use --only or --signature");
+    Chosen = Entry.first;
+  }
+  if (!Chosen)
+    return fail("no active definition");
+  if (!planAnnotations(M, Flags, Work))
+    return nullptr;
+  if (Work.size() != 1 || Work.front().Fn != Chosen ||
+      Work.front().Forward || Work.front().Wrap)
+    return fail("requires one definition without fw or wrap");
+  return Chosen;
+}
+
+// WeakVH becomes null on deletion instead of following a replacement.
+// Keep only scalar settings and the original identity, never marker pointers.
+// This guard does not inject attributes or change inlining policy.
+struct MarkedIdentity {
+  bool Failed = true;
+  WeakVH Original;
+  ForwardProfile Profile;
+  std::string Name;
+  unsigned Enable = 0, Disable = 0, SubFilter = 0;
+  std::optional<unsigned> SplitCount;
+
+  bool matches(Function *F, const SourceFlags &S) const {
+    return Original == F && Name == F->getName() && Enable == S.Enable &&
+           Disable == S.Disable && SubFilter == S.SubFilter && SplitCount == S.SplitCount &&
+           Profile.Times == S.Profile.Times && Profile.Probability == S.Profile.Probability;
+  }
+};
+
 static constexpr StringLiteral BoundaryKey("aurora.pending-boundary");
 
-struct KeepBoundaryPass : PassInfoMixin<KeepBoundaryPass> {
+struct CheckSelectionPass : PassInfoMixin<CheckSelectionPass> {
+  explicit CheckSelectionPass(std::shared_ptr<MarkedIdentity> State) : State(State) {}
+  std::shared_ptr<MarkedIdentity> State;
+
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
     auto reject = [&](StringRef Why) {
+      if (State)
+        State->Failed = true;
       M.getContext().emitError(Twine("Aurora --keep-boundary: ") + Why);
       return PreservedAnalyses::all();
     };
@@ -1205,7 +1265,25 @@ struct KeepBoundaryPass : PassInfoMixin<KeepBoundaryPass> {
         std::getenv("AURORA_SYMBOLS"))
       return reject("expected one target or one active annotation");
     Function *Chosen = nullptr;
-    if (hasExplicitTarget()) {
+    if (State) {
+      State->Failed = true;
+      SourceMap Flags;
+      SmallVector<Plan> Work;
+      Chosen = singleMarked(M, Flags, Work);
+      if (!Chosen)
+        return PreservedAnalyses::all();
+      const auto &S = Flags[Chosen];
+      State->Original = Chosen;
+      State->Name = Chosen->getName().str();
+      State->Enable = S.Enable;
+      State->Disable = S.Disable;
+      State->SubFilter = S.SubFilter;
+      State->SplitCount = S.SplitCount;
+      State->Profile = S.Profile;
+      State->Failed = false;
+      if (!std::getenv("AURORA_KEEP_BOUNDARY"))
+        return PreservedAnalyses::all();
+    } else if (hasExplicitTarget()) {
       Chosen = explicitTarget(M);
       if (!Chosen)
         return PreservedAnalyses::all();
@@ -1275,7 +1353,9 @@ void explainSource(const SourceFlags &Flags) {
 }
 
 struct AuroraPass : PassInfoMixin<AuroraPass> {
-  explicit AuroraPass(bool Clang = false) : FromClang(Clang) {}
+  explicit AuroraPass(bool Clang = false, std::shared_ptr<MarkedIdentity> State = {})
+      : FromClang(Clang), State(State) {}
+  std::shared_ptr<MarkedIdentity> State;
   bool FromClang;
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &MA) {
     if (const char *Mode = std::getenv("AURORA_QUERY")) {
@@ -1358,10 +1438,28 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
       return PreservedAnalyses::all();
     }
     SmallVector<Plan> Work;
-    Function *Only = explicitTarget(M);
-    if (hasExplicitTarget() && !Only)
+    SourceMap Flags;
+    const char *Single = std::getenv("AURORA_SINGLE_MARKED");
+    if (State && State->Failed)
+      return PreservedAnalyses::all(); // Already diagnosed at pipeline start.
+    Function *Only = Single ? singleMarked(M, Flags, Work) : explicitTarget(M);
+    if ((Single || hasExplicitTarget()) && !Only)
       return PreservedAnalyses::all();
     const char *Boundary = FromClang ? std::getenv("AURORA_KEEP_BOUNDARY") : nullptr;
+    if (Single && FromClang) {
+      if (!State || !State->matches(Only, Flags[Only])) {
+        M.getContext().emitError("Aurora --single-marked: definition or profile changed during optimization");
+        return PreservedAnalyses::all();
+      }
+      if (StringRef(Single) == "baseline") {
+        // Return untouched optimized IR to the audit. opt will independently
+        // recheck cardinality before applying the single selected profile.
+        if (Boundary && !confirmBoundary(M, Only))
+          return PreservedAnalyses::none();
+        errs() << "Aurora single-marked target-hex=" << toHex(Only->getName()) << "\n";
+        return Boundary ? PreservedAnalyses::none() : PreservedAnalyses::all();
+      }
+    }
     if (Boundary && StringRef(Boundary) == "baseline") {
       // Static audit feeds this common optimized IR to both builds.
       confirmBoundary(M, Only);
@@ -1375,7 +1473,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
       M.getContext().emitError("--caller requires exclusive selection");
       return PreservedAnalyses::all();
     }
-    const bool FromMarkers = std::getenv("AURORA_FROM_MARKERS") != nullptr;
+    const bool FromMarkers = Single || std::getenv("AURORA_FROM_MARKERS") != nullptr;
     if (FromMarkers && (!Only || std::getenv("AURORA_PASSES") ||
                         std::getenv("AURORA_SUB_OPS") || std::getenv("AURORA_SPLIT_NUM") ||
                         std::getenv("AURORA_FW_TIMES") || std::getenv("AURORA_FW_PROB"))) {
@@ -1393,7 +1491,6 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
           "Aurora: cannot combine source markers with other selectors");
       return PreservedAnalyses::all();
     }
-    SourceMap Flags;
     if (Only)
       Flags.try_emplace(Only);
     else if (!Automatic) {
@@ -1405,9 +1502,9 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
     auto Mode = FromMarkers ? AnnotationMode::Selected
                 : Automatic ? AnnotationMode::Automatic
                             : AnnotationMode::Explicit;
-    if (!readAnnotations(M, Flags, Mode))
+    if (!Single && !readAnnotations(M, Flags, Mode))
       return PreservedAnalyses::all();
-    if ((Automatic || FromMarkers) && !planAnnotations(M, Flags, Work))
+    if (!Single && (Automatic || FromMarkers) && !planAnnotations(M, Flags, Work))
       return PreservedAnalyses::all();
     if (FromMarkers && (Work.size() != 1 || Work.front().Fn != Only ||
                         Work.front().Wrap || Work.front().Forward)) {
@@ -1599,6 +1696,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
           << (P.Local ? " scope=local shape=ok" : "")
           << (P.Local && P.Split ? " partition=ok" : "")
           << (P.SSA ? " ssa=1 promoted=" + std::to_string(Promoted) : "")
+          << (Single ? " selection=single-marked" : "")
           << (FromMarkers ? " profile=markers" : "")
           << (Only        ? " source=only"
               : Caller    ? " source=caller"
@@ -1614,21 +1712,24 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
 };
 } // namespace
 extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
-  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.25.0", [](PassBuilder &P) {
+  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.26.0", [](PassBuilder &P) {
             // Do not change an ordinary compilation just because the plugin
             // was loaded. The driver opts in only for this compiler process.
             if (const auto *A = std::getenv("AURORA_CLANG_ANNOTATIONS");
                 A && StringRef(A) == "1") {
-              if (std::getenv("AURORA_KEEP_BOUNDARY"))
+              std::shared_ptr<MarkedIdentity> State;
+              if (std::getenv("AURORA_SINGLE_MARKED"))
+                State = std::make_shared<MarkedIdentity>();
+              if (State || std::getenv("AURORA_KEEP_BOUNDARY"))
                 P.registerPipelineStartEPCallback(
-                    [](ModulePassManager &PM, OptimizationLevel) {
-                      PM.addPass(KeepBoundaryPass());
+                    [State](ModulePassManager &PM, OptimizationLevel) {
+                      PM.addPass(CheckSelectionPass(State));
                     });
-              P.registerOptimizerLastEPCallback([](ModulePassManager &PM,
+              P.registerOptimizerLastEPCallback([State](ModulePassManager &PM,
                                                    OptimizationLevel,
                                                    ThinOrFullLTOPhase Phase) {
                 if (Phase == ThinOrFullLTOPhase::None)
-                  PM.addPass(AuroraPass(true));
+                  PM.addPass(AuroraPass(true, State));
               });
             }
             P.registerPipelineParsingCallback(

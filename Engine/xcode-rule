@@ -39,8 +39,11 @@ case ${AURORA_MODE:-plain} in
           args+=(--only "$AURORA_FUNCTION");;
     rules) [[ -f ${AURORA_RULES:-} ]] || fail 'set AURORA_RULES'
            args+=(--rules "$AURORA_RULES");;
+    single-marked)
+        [[ -z ${AURORA_FUNCTION:-} ]] || fail 'clear AURORA_FUNCTION for single-marked'
+        args+=(--single-marked);;
     annotations) ;;
-    *) fail 'AURORA_MODE must be plain, only, signature, caller, rules or annotations';;
+    *) fail 'AURORA_MODE must be plain, only, signature, caller, rules, single-marked or annotations';;
 esac
 case ${AURORA_KEEP_BOUNDARY:-NO} in
     YES) args+=(--keep-boundary);;

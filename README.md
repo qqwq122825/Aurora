@@ -1,4 +1,4 @@
-# Aurora 0.25.0
+# Aurora 0.26.0
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -47,7 +47,7 @@ Aurora 是独立实现，兼容 [Hikari 的部分函数标记](https://github.co
 
 ## 核对自己的单个函数
 
-`--audit` 不带其他参数时仍运行内置 Swift 示例。指定 `--source` 与 `--only` 或 `--signature` 后，工具只编译所选源码、比较两份静态库；除非明确给出 `--run-client`，不会运行自定义模块或客户端。输出目录必须尚不存在。
+`--audit` 不带其他参数时仍运行内置 Swift 示例。指定 `--source` 和一个选择器（`--only`、`--signature` 或 `--single-marked`）后，工具只编译所选源码、比较两份静态库；除非明确给出 `--run-client`，不会运行自定义模块或客户端。输出目录必须尚不存在。
 
 ```sh
 # 同一份优化后 IR，单独拆分 level。检查静态库，不运行客户端。
@@ -85,6 +85,24 @@ xcodebuild -project Xcode/AuroraSample.xcodeproj -target AuroraMarked -configura
 
 ## 只选一个函数
 
+### 只有一个函数应该生效，但不想手写符号名
+
+使用 **`--single-marked`**。它只接受一个有效的源码标记目标。若以后有人给第二个函数加了标记，构建会失败，不会自动扩大范围。旧的无选择参数模式仍可处理多个函数。
+
+```sh
+./Engine/clang-module macosx OneOverload Engine/Tests/SingleMarked.cpp --single-marked --ir
+./Aurora.command --audit OneAudit --source Engine/Tests/SingleMarked.cpp \
+  --single-marked --run-client Engine/Tests/BoundaryClient.c
+./Aurora.command --review OneAudit
+```
+
+[示例](Engine/Tests/SingleMarked.cpp)里两个 C++ 重载都有 `sub`，但一元版本同时有 `nosub`，所以只选二元版本。检查日志中的 `selection=single-marked profile=markers source=only`，以及报告里的 `single_marked`、`symbol` 和 `changed`。要验证拒绝路径，把第一条命令换成新目录和 [Partition.c](Engine/Tests/Partition.c)：`level` 和 `scaled` 都有效，必须明确指定其中一个。
+
+- 以当前翻译单元发出的 LLVM 定义为单位，不是数注解条数。先扣除否定标记，再计数。不会根据哪个函数更容易处理来打破平局。
+- Clang 在优化前后分别检查候选数量、定义身份和标记设置；目标消失、被替换、设置发生变化都会停止。默认不改内联策略；如需保留本文件内的直接调用，可另加 `--keep-boundary`。已被内联到别处的副本不在选择范围内。
+- 已有 IR 可用 `./Engine/aurora Input.ll Result.ll --single-marked`，只检查收到的这份 IR，无法追溯编译前状态。Xcode 使用 `AURORA_MODE=single-marked`，清空 `AURORA_FUNCTION`，关闭 `AURORA_FROM_MARKERS`。
+- 支持 C、C++、Objective-C 和 Objective-C++。旧式方法仍需 `--hikari-methods` 清单；对照报告要求这种情况下目标是 Objective-C 方法。此模式不接受其他选择器、手动步骤或参数覆盖，不生成包装函数。Swift 仍用 `--only` 或 `--signature`。
+
 ### 已有标记，只想按其中一个函数的设置编译
 
 使用 `--from-markers` 配合 `--only`（C++ 重载也可用 `--signature`）。这是 Aurora 的选择选项，沿用 [Hikari 函数标记](https://github.com/HikariObfuscator/Hikari/wiki/Functions-Annotations)中已支持的步骤，不需要删除同一文件内其他函数的标记。
@@ -100,6 +118,7 @@ xcodebuild -project Xcode/AuroraSample.xcodeproj -target AuroraMarked -configura
 
 | 选择方式 | 步骤来自哪里 | 其他有标记的函数 |
 |---|---|---|
+| `--single-marked` | 唯一有效定义的源码标记与局部参数 | 有第二个有效定义即失败 |
 | 只写 `--only` | 既有默认值或显式选项，仍检查否定标记 | 不选 |
 | `--only` 加 `--from-markers` | 所选定义自己的有效标记及局部参数 | 不选 |
 | `clang-module` 不指定目标 | 按各函数的标记自动选择 | 可能同时选中 |

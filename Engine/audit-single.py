@@ -38,6 +38,8 @@ def options():
     p.add_argument('out', type=Path, metavar='NEW_DIRECTORY')
     p.add_argument('--source', type=Path, help='C-family file or Swift file/directory')
     target = p.add_mutually_exclusive_group()
+    target.add_argument('--single-marked', action='store_true',
+                        help='require one active marked definition before and after Clang optimization')
     target.add_argument('--signature', metavar='TEXT', help='exact Swift or C++ signature from --explain')
     target.add_argument('--only', metavar='SYMBOL', help='exact IR name or printable Objective-C method')
     p.add_argument('--from-markers', action='store_true',
@@ -68,9 +70,13 @@ def options():
         args.module = 'AuroraScene'
         args.only = DEMO
         args.run_client = ROOT/'Sources/AuroraCheck/Client.swift'
-    selector = args.only or args.signature
+    if args.single_marked:
+        if args.from_markers:
+            p.error('--single-marked already reads source markers')
+        args.from_markers = True
+    selector = args.only or args.signature or ('--single-marked' if args.single_marked else None)
     if not args.source or not selector or not selector.isprintable():
-        p.error('custom audits require --source and one exact --only or --signature')
+        p.error('custom audits require --source and one exact --only or --signature, or --single-marked')
     args.source = args.source.resolve()
     args.swift = args.source.is_dir() or args.source.suffix == '.swift'
     if not args.source.is_dir() and not args.source.is_file():
@@ -87,7 +93,8 @@ def options():
     if args.hikari_methods is not None:
         if not args.hikari_methods or args.swift or args.source.suffix not in OBJC:
             p.error('--hikari-methods requires a nonempty list and a .m or .mm file')
-        if not args.only or not args.only.startswith(('+[', '-[')) or not args.only.endswith(']'):
+        if not args.single_marked and (not args.only or not args.only.startswith(('+[', '-['))
+                                       or not args.only.endswith(']')):
             p.error('--hikari-methods requires --only with one exact Objective-C method')
         if args.keep_boundary:
             p.error('--keep-boundary is for direct calls, not Objective-C method dispatch')
@@ -260,9 +267,11 @@ def build_ir(args, build, sdk, run):
     selection = ('--only', args.only)
     if args.signature:
         selection = ('--signature', args.signature)
-    if args.from_markers:
+    if args.single_marked:
+        selection = ('--single-marked',)
+    elif args.from_markers:
         selection = ('--from-markers', *selection)
-    if args.signature or args.keep_boundary:
+    if args.single_marked or args.signature or args.keep_boundary:
         # Use one build of the pass for transformation and independent
         # --explain verification on the identical, unmodified input IR.
         plugin = build.parent/'Audit.bundle'
@@ -275,10 +284,15 @@ def build_ir(args, build, sdk, run):
         build.mkdir()
         front = {}
         flags = []
-        if args.keep_boundary:
+        if args.single_marked or args.keep_boundary:
             flags.append('-fpass-plugin=' + str(plugin))
-            front = {'AURORA_CLANG_ANNOTATIONS': '1', 'AURORA_KEEP_BOUNDARY': 'baseline',
-                     'AURORA_SIGNATURE' if args.signature else 'AURORA_ONLY': selection[-1]}
+            front['AURORA_CLANG_ANNOTATIONS'] = '1'
+            if args.single_marked:
+                front['AURORA_SINGLE_MARKED'] = 'baseline'
+            else:
+                front['AURORA_SIGNATURE' if args.signature else 'AURORA_ONLY'] = selection[-1]
+            if args.keep_boundary:
+                front['AURORA_KEEP_BOUNDARY'] = 'baseline'
         compile_clang_ir(args, build, sdk, run, flags, front)
         log = run(HERE/'aurora', build/'Scene.ll', build/'Result.ll',
                   *selection, settings=env)
@@ -290,7 +304,10 @@ def build_ir(args, build, sdk, run):
                    if line.endswith('\tsignature=' + args.signature)]
         require(len(matches) == 1, 'cannot confirm a unique signature')
         args.only = matches[0]
-    if args.signature or args.keep_boundary:
+    if args.single_marked:
+        require(' selection=single-marked profile=markers source=only' in log,
+                'missing single-marked confirmation')
+    if args.single_marked or args.signature or args.keep_boundary:
         plugin.unlink()
     require(log.count('source=only') == 1 and 'wrap=0' in log, 'unexpected selectors')
     run(TOOLS/'opt', '-S', '-passes=verify', build/'Scene.ll', '-o', build/'Normal.ll')
@@ -344,6 +361,21 @@ def audit(args, out):
                 print(proc.stdout.decode(errors='replace'), file=log)
             print('stderr:', proc.stderr.decode(errors='replace'), file=log)
         require(not proc.returncode, proc.stderr.decode(errors='replace') or 'failed: ' + str(cmd[0]))
+        if settings.get('AURORA_SINGLE_MARKED') == 'baseline':
+            # Only accept the plugin's verified identity, never infer a winner
+            # from changed bodies or the last line of a compiler diagnostic.
+            matches = re.findall(rb'^Aurora single-marked target-hex=([0-9A-Fa-f]+)$',
+                                 proc.stderr, re.M)
+            require(len(matches) == 1 and len(matches[0]) % 2 == 0, 'missing unique target')
+            raw = bytes.fromhex(matches[0].decode('ascii'))
+            if raw.startswith((b'\x01+[', b'\x01-[')):
+                raw = raw[1:]
+            require(raw and raw.isascii() and raw.decode('ascii').isprintable(),
+                    'unsupported target spelling for archive comparison')
+            args.only = raw.decode('ascii')
+            if args.hikari_methods:
+                require(args.only.startswith(('+[', '-[')) and args.only.endswith(']'),
+                        'expected a single marked Objective-C method')
         if settings.get('AURORA_KEEP_BOUNDARY') == 'baseline':
             matches = re.findall(rb'^Aurora boundary .+ directCalls=([1-9][0-9]*)$', proc.stderr, re.M)
             require(len(matches) == 1, 'missing unique boundary confirmation')
@@ -357,7 +389,7 @@ def audit(args, out):
     build = out/'Build'
     before, after, stats = build_ir(args, build, sdk, run)
     report = dict(schema=1, demo=args.demo, symbol=args.only, signature=args.signature, defined=len(before), changed=[args.only], stats=stats,
-                  keep_boundary=args.keep_boundary, direct_calls=args.direct_calls,
+                  single_marked=args.single_marked, keep_boundary=args.keep_boundary, direct_calls=args.direct_calls,
                   objc_arc=args.objc_arc, client_arc=args.client_arc, foundation=args.foundation,
                   hikari_methods=args.legacy, from_markers=args.from_markers,
                   target=TARGET, module=args.module, passes=args.passes, sub_ops=args.sub_ops, split_num=args.split_num,
@@ -429,7 +461,7 @@ def render(out, report):
     plain, only = report['builds'].values()
     comparison = report['comparison']
     heading = '相同' if comparison['archive']['target_equal'] else '不同'
-    md = ['# Aurora 0.25.0 · 单函数静态对照', '',
+    md = ['# Aurora 0.26.0 · 单函数静态对照', '',
           f'**静态库中目标符号的指令字节{heading}。** 统一使用同一份优化后的 IR 和同一后端。',
           f'共 {report["defined"]} 个原始函数定义，只有指定函数的 IR 发生变化，未增删函数。', '',
           '~~~text', *([report['signature']] if report['signature'] else []), report['symbol'], report['stats'].strip(), '~~~', '',
@@ -450,6 +482,8 @@ def render(out, report):
         md.append('- 客户端也启用 ARC，只编译一次。')
     if report['foundation']:
         md.append('- 两组客户端均显式链接 Foundation。')
+    if report['single_marked']:
+        md.append('- 严格单选：编译器在优化前后确认同一有效标记定义，处理输入 IR 时再次检查只有一个目标。')
     if report['from_markers']:
         md.append('- 仅采用所选定义的有效源码标记和局部参数，否定标记优先。没有套用默认步骤。')
     if report['hikari_methods']:
