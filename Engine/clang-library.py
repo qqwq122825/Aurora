@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Build two static libraries with one selection across all listed Clang units."""
+import argparse
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+BIN = Path(os.environ.get('LLVM_ROOT', '/opt/homebrew/opt/llvm@21')) / 'bin'
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(HERE))
+from instruction_review import check, definitions, sha
+
+CXX = {'.cc', '.cpp', '.cxx', '.mm'}
+OBJC = {'.m', '.mm'}
+ARCH = platform.machine()
+TARGETS = {'macosx': ARCH + '-apple-macosx13.0',
+           'iphonesimulator': ARCH + '-apple-ios16.0-simulator',
+           'iphoneos': 'arm64-apple-ios16.0'}
+
+
+def run(*cmd, settings=None):
+    env = {k: v for k, v in os.environ.items() if not k.startswith('AURORA_')}
+    env.update(settings or {})
+    p = subprocess.run(cmd, capture_output=True, env=env)
+    diagnostics = p.stderr.decode(errors='replace')
+    if p.returncode:
+        raise ValueError(diagnostics.strip() or 'failed: ' + str(cmd[0]))
+    for line in diagnostics.splitlines():
+        if not line.startswith('Aurora inventory '):
+            print(line, file=sys.stderr)
+    return p.stdout, diagnostics
+
+
+def scan(src, ir, flags, plugin, arc):
+    cxx = src.suffix in CXX
+    driver = BIN / ('clang++' if cxx else 'clang')
+    options = ['-std=c++17' if cxx else '-std=c17', '-I', HERE]
+    if arc and src.suffix in OBJC:
+        options.append('-fobjc-arc')
+    _, diag = run(driver, *flags, *options, '-fpass-plugin=' + str(plugin),
+                  '-S', '-emit-llvm', src, '-o', ir,
+                  settings={'AURORA_CLANG_ANNOTATIONS': '1', 'AURORA_SINGLE_MARKED': 'inventory'})
+    # The plugin checks identity before and after optimization. Empty and
+    # failed inventories are different; a stale plugin is not an empty unit.
+    records = re.findall(r'^Aurora inventory (.*)$', diag, re.M)
+    check(len(records) == 1, 'missing or ambiguous inventory: ' + str(src))
+    if records[0] == 'peer':
+        return None
+    match = re.fullmatch(r'target-hex=([A-Fa-f0-9]+)', records[0])
+    check(match, 'invalid inventory: ' + str(src))
+    name = bytes.fromhex(match[1]).decode('ascii')
+    if name.startswith(('\x01+[', '\x01-[')):
+        name = name[1:]
+    check(name and name.isprintable(), 'unsupported symbol spelling')
+    return name
+
+
+def build(args, tmp, dest):
+    if os.environ.get('AURORA_PLUGIN'):
+        plugin = Path(os.environ['AURORA_PLUGIN']).resolve()
+    else:
+        plugin = tmp / 'Aurora.bundle'
+        run(HERE/'aurora', '--build', plugin)
+    sdk = run('xcrun', '--sdk', args.sdk, '--show-sdk-path')[0].decode().strip()
+    flags = ['-target', TARGETS[args.sdk], '-isysroot', sdk, '-O2']
+    inputs = []
+    targets = []
+    for i, src in enumerate(args.sources):
+        ir = tmp / f'unit{i:04}.ll'
+        name = scan(src, ir, flags, plugin, args.objc_arc)
+        inputs.append(ir)
+        if name:
+            targets.append((i, name))
+    check(len(targets) == 1, f'expected one active definition across all sources, got {len(targets)}')
+    chosen, name = targets[0]
+
+    # Do not reopen a source, header or generated include after the inventory.
+    # Both versions share the very same optimized frontend snapshot.
+    plain, only = dest/'Plain', dest/'Only'
+    plain.mkdir(parents=True)
+    only.mkdir()
+    original, result = plain/'Selected.ll', only/'Selected.ll'
+    run(BIN/'opt', '-S', '-passes=verify', inputs[chosen], '-o', original)
+    log = run(HERE/'aurora', inputs[chosen], result, '--single-marked',
+              settings={'AURORA_PLUGIN': str(plugin)})[0].decode()
+    (dest/'Aurora.log').write_text(log)
+    before, after = definitions(original), definitions(result)
+    check(before.keys() == after.keys(), 'IR definition set changed')
+    check([k for k in before if before[k] != after[k]] == [name],
+          'unexpected IR change outside the selected definition')
+
+    members, symbols = [], set()
+    backend = [BIN/'clang', *flags, '-Xclang', '-disable-llvm-passes', '-x', 'ir', '-c']
+    for i, ir in enumerate(inputs):
+        member = ir.with_suffix('.o').name
+        a, b = plain/member, only/member
+        run(*backend, original if i == chosen else ir, '-o', a)
+        if i == chosen:
+            run(*backend, result, '-o', b)
+        else:
+            shutil.copyfile(a, b)
+        exported = run(BIN/'llvm-nm', '-gjU', a)[0].splitlines()
+        check(not symbols.intersection(exported), 'duplicate external definition in ' + str(args.sources[i]))
+        symbols.update(exported)
+        if i == chosen:
+            check(sorted(exported) == sorted(run(BIN/'llvm-nm', '-gjU', b)[0].splitlines()),
+                  'external symbol set changed')
+        left, right = sha(a.read_bytes()), sha(b.read_bytes())
+        if i == chosen:
+            check(left != right, 'selected IR changed but the object is byte-identical: ' + member)
+        else:
+            check(left == right, 'unexpected peer change: ' + member)
+        members.append(dict(source=str(args.sources[i]), member=member, changed=left != right,
+                            plain_sha256=left, only_sha256=right))
+
+    archives = {}
+    for folder in (plain, only):
+        archive = folder/'libAurora.a'
+        objects = [folder/m['member'] for m in members]
+        ar = BIN/'llvm-ar'
+        run(ar, '--format=darwin', 'rcsD', archive, *objects)
+        check(run(ar, 't', archive)[0].decode().splitlines() == [obj.name for obj in objects],
+              'unexpected archive member list')
+        for obj in objects:
+            check(run(ar, 'p', archive, obj.name)[0] == obj.read_bytes(),
+                  'archive member mismatch: ' + obj.name)
+            obj.unlink()
+        archives[folder.name] = sha(archive.read_bytes())
+    report = dict(sdk=args.sdk, triple=TARGETS[args.sdk], objc_arc=args.objc_arc,
+                  target=name, selected=members[chosen]['member'], members=members,
+                  selected_unit_definitions=len(before), archive_sha256=archives)
+    (dest/'summary.json').write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n')
+    return name
+
+
+def main():
+    p = argparse.ArgumentParser(prog='Aurora.command --library', allow_abbrev=False)
+    p.add_argument('sdk', choices=TARGETS)
+    p.add_argument('output', type=Path)
+    p.add_argument('--single-marked', required=True, action='store_true')
+    p.add_argument('--objc-arc', action='store_true')
+    p.add_argument('sources', nargs='+', type=Path)
+    args = p.parse_args()
+    if any(not src.is_file() or src.suffix not in CXX | OBJC | {'.c'} for src in args.sources):
+        p.error('expected C, C++, Objective-C or Objective-C++ source files')
+    if args.objc_arc and not any(src.suffix in OBJC for src in args.sources):
+        p.error('--objc-arc requires an Objective-C or Objective-C++ source')
+    args.sources = [src.absolute() for src in args.sources]
+    if len({(s.stat().st_dev, s.stat().st_ino) for s in args.sources}) != len(args.sources):
+        p.error('duplicate input file')
+    out = args.output.absolute()
+    if out.exists() or out.is_symlink():
+        p.exit(3, 'output already exists: ' + str(out) + '\n')
+    with tempfile.TemporaryDirectory(prefix='.aurora-library.', dir=out.parent) as temp:
+        stage = Path(temp)/'build'
+        name = build(args, Path(temp), stage)
+        check(not os.path.lexists(out), 'output appeared during build')
+        stage.rename(out)
+    print(f'Aurora library: target={name} members={len(args.sources)} changed=1')
+    print(out/'Only/libAurora.a')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError) as exc:
+        sys.exit('Aurora library: ' + str(exc))

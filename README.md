@@ -1,4 +1,4 @@
-# Aurora 0.27.0
+# Aurora 0.28.0
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -127,6 +127,24 @@ xcodebuild -project Xcode/AuroraSample.xcodeproj -target AuroraMarked -configura
 - Clang 在优化前后分别检查候选数量、定义身份和标记设置；目标消失、被替换、设置发生变化都会停止。默认不改内联策略；如需保留本文件内的直接调用，可另加 `--keep-boundary`。已被内联到别处的副本不在选择范围内。
 - 已有 IR 可用 `./Engine/aurora Input.ll Result.ll --single-marked`，只检查收到的这份 IR，无法追溯编译前状态。Xcode 使用 `AURORA_MODE=single-marked`，清空 `AURORA_FUNCTION`，关闭 `AURORA_FROM_MARKERS`。
 - 支持 C、C++、Objective-C 和 Objective-C++。旧式方法仍需 `--hikari-methods` 清单；对照报告要求这种情况下目标是 Objective-C 方法。此模式不接受其他选择器、手动步骤或参数覆盖，不生成包装函数。Swift 仍用 `--only` 或 `--signature`。
+
+### 一组源文件合起来只允许一个目标
+
+`clang-module` 和 Xcode 文件规则分别检查每个翻译单元。要让多个文件共享一个名额，请一次列出所有源文件：
+
+```sh
+./Aurora.command --library macosx MeterBuild --single-marked \
+  Engine/Tests/LibraryPeer.c Engine/Tests/SingleMarked.cpp
+cat MeterBuild/summary.json
+xcrun ar t MeterBuild/Only/libAurora.a
+python3 Engine/verify-library.py
+```
+
+示例中 C 文件的 `nosub` 抵消了同一函数上的 `sub`。唯一目标是 C++ 的 `Meter::weighted(unsigned, unsigned)`。再加入 `Engine/Tests/Pair.cpp` 就有两个目标，构建失败。只统计本次显式列出的文件，不扫描整个 Xcode 工程或其他库。
+
+- 产物是 `Plain/libAurora.a` 和 `Only/libAurora.a`，应用只链接其中一份。两份库来自同一次前端编译；先逐文件检查优化前后标记，汇总后再处理唯一目标。没有目标、多个目标、设置无效、外部定义重名（含弱定义）或目标对象字节没变时都不发布。需要使用一个未占用的输出目录。
+- 两份 `Selected.ll` 用于对照选中文件，要求定义集合一致、只有目标函数的 IR 函数体变化。其余文件各编译一次并复用对象，归档后逐项读回比对。成员按输入顺序编号，允许不同目录下的同名文件。`summary.json` 包含路径、成员名、对象与静态库 SHA-256。它不是 `--review` 的输入；同一对象内其他函数的机器码和链接后的布局仍需另做 `--audit`。对象不同也不代表代码明显更难读。
+- 使用 LLVM 21、`-O2`、C17/C++17，支持 `macosx`、`iphonesimulator` 和 `iphoneos`。`--objc-arc` 只对 `.m`、`.mm` 生效。使用函数注解或 `AuroraMarkers.h` 的方法标记，不自动转换旧式外部函数调用。暂不读取工程设置，不支持 LTO、Swift、手动指定变换或其他选择器。不会自动执行客户端。
 
 ### 已有标记，只想按其中一个函数的设置编译
 

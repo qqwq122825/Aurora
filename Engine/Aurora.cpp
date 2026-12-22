@@ -1,4 +1,4 @@
-// Aurora 0.27.0: bounded numeric pipelines and local integer arithmetic edits.
+// Aurora 0.28.0: bounded numeric pipelines and local integer arithmetic edits.
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
@@ -961,12 +961,13 @@ bool validatePlan(Module &M, Plan &P, const SourceFlags &Flags) {
 
 // Explicit selectors prepopulate Flags with exactly the requested functions.
 // Do not inspect or consume method markers from any other function.
-enum class AnnotationMode { Automatic, Selected, Explicit, Query };
+enum class AnnotationMode { Automatic, Inventory, Selected, Explicit, Query };
 
 bool readAnnotations(Module &M, SourceMap &Flags, AnnotationMode Mode) {
   // Reading a profile and scanning every definition are independent choices.
   // Selected reads settings only for the exact target pre-seeded in Flags.
-  const bool Automatic = Mode == AnnotationMode::Automatic;
+  const bool Automatic = Mode == AnnotationMode::Automatic ||
+                         Mode == AnnotationMode::Inventory;
   const bool Query = Mode == AnnotationMode::Query;
   const bool ReadProfile = Automatic || Mode == AnnotationMode::Selected;
   auto fail = [&](const Twine &Message) {
@@ -1070,12 +1071,13 @@ bool readAnnotations(Module &M, SourceMap &Flags, AnnotationMode Mode) {
       Flags[&F].Markers.push_back(II);
     }
   }
-  if (!Query && Automatic && Flags.empty())
+  if (Mode == AnnotationMode::Automatic && Flags.empty())
     return fail("no recognized function markers");
   return true;
 }
 
-bool planAnnotations(Module &M, SourceMap &Flags, SmallVectorImpl<Plan> &Work) {
+bool planAnnotations(Module &M, SourceMap &Flags, SmallVectorImpl<Plan> &Work,
+                     bool AllowEmpty = false) {
   for (auto &F : M) {
     auto It = Flags.find(&F);
     if (It == Flags.end())
@@ -1117,7 +1119,7 @@ bool planAnnotations(Module &M, SourceMap &Flags, SmallVectorImpl<Plan> &Work) {
     if (Work.back().Forward)
       Work.back().Profile = Profile;
   }
-  if (!Work.empty())
+  if (AllowEmpty || !Work.empty())
     return true;
   M.getContext().emitError(
       "Aurora annotations: all requested steps were disabled or no active markers");
@@ -1197,10 +1199,14 @@ bool hasExplicitTarget() {
 
 // A guarded selection counts definitions after local vetoes, not annotation
 // records. Never break a tie using eligibility or optimization order.
-Function *singleMarked(Module &M, SourceMap &Flags, SmallVectorImpl<Plan> &Work) {
-  auto fail = [&](StringRef Why) -> Function * {
+// Inventory permits a successful null selection (an ordinary peer), never
+// an invalid profile. The single-file driver still requires one definition.
+bool singleMarked(Module &M, SourceMap &Flags, SmallVectorImpl<Plan> &Work,
+                  Function *&Chosen, bool Inventory) {
+  Chosen = nullptr;
+  auto fail = [&](StringRef Why) {
     M.getContext().emitError(Twine("Aurora --single-marked: ") + Why);
-    return nullptr;
+    return false;
   };
   if (hasExplicitTarget() || std::getenv("AURORA_FROM_MARKERS") ||
       std::getenv("AURORA_RULES_FILE") || std::getenv("AURORA_CALLER") ||
@@ -1209,9 +1215,9 @@ Function *singleMarked(Module &M, SourceMap &Flags, SmallVectorImpl<Plan> &Work)
       std::getenv("AURORA_SPLIT_NUM") || std::getenv("AURORA_FW_TIMES") ||
       std::getenv("AURORA_FW_PROB"))
     return fail("cannot combine with other selectors or step overrides");
-  if (!readAnnotations(M, Flags, AnnotationMode::Automatic))
-    return nullptr;
-  Function *Chosen = nullptr;
+  auto Mode = Inventory ? AnnotationMode::Inventory : AnnotationMode::Automatic;
+  if (!readAnnotations(M, Flags, Mode))
+    return false;
   for (auto &Entry : Flags) {
     const auto &S = Entry.second;
     if (!(S.Enable & ~S.Disable))
@@ -1220,21 +1226,26 @@ Function *singleMarked(Module &M, SourceMap &Flags, SmallVectorImpl<Plan> &Work)
       return fail("multiple active definitions; use --only or --signature");
     Chosen = Entry.first;
   }
-  if (!Chosen)
+  if (!Chosen && !Inventory)
     return fail("no active definition");
-  if (!planAnnotations(M, Flags, Work))
-    return nullptr;
+  if (!planAnnotations(M, Flags, Work, Inventory))
+    return false;
+  if (!Chosen)
+    return Work.empty();
   if (Work.size() != 1 || Work.front().Fn != Chosen ||
       Work.front().Forward || Work.front().Wrap)
     return fail("requires one definition without fw or wrap");
-  return Chosen;
+  return true;
 }
 
 // WeakVH becomes null on deletion instead of following a replacement.
 // Keep only scalar settings and the original identity, never marker pointers.
 // This guard does not inject attributes or change inlining policy.
 struct MarkedIdentity {
+  explicit MarkedIdentity(bool Inventory) : Inventory(Inventory) {}
+  const bool Inventory;
   bool Failed = true;
+  bool Peer = false;
   WeakVH Original;
   ForwardProfile Profile;
   std::string Name;
@@ -1269,9 +1280,13 @@ struct CheckSelectionPass : PassInfoMixin<CheckSelectionPass> {
       State->Failed = true;
       SourceMap Flags;
       SmallVector<Plan> Work;
-      Chosen = singleMarked(M, Flags, Work);
-      if (!Chosen)
+      if (!singleMarked(M, Flags, Work, Chosen, State->Inventory))
         return PreservedAnalyses::all();
+      State->Peer = !Chosen;
+      if (State->Peer) {
+        State->Failed = false;
+        return PreservedAnalyses::all();
+      }
       const auto &S = Flags[Chosen];
       State->Original = Chosen;
       State->Name = Chosen->getName().str();
@@ -1442,21 +1457,36 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
     const char *Single = std::getenv("AURORA_SINGLE_MARKED");
     if (State && State->Failed)
       return PreservedAnalyses::all(); // Already diagnosed at pipeline start.
-    Function *Only = Single ? singleMarked(M, Flags, Work) : explicitTarget(M);
-    if ((Single || hasExplicitTarget()) && !Only)
-      return PreservedAnalyses::all();
+    bool Inventory = Single && FromClang && StringRef(Single) == "inventory";
+    Function *Only = nullptr;
+    if (Single) {
+      if (!singleMarked(M, Flags, Work, Only, Inventory))
+        return PreservedAnalyses::all();
+      if (Inventory && !Only) {
+        if (State && State->Peer)
+          errs() << "Aurora inventory peer\n";
+        else
+          M.getContext().emitError("Aurora: selected definition lost during optimization");
+        return PreservedAnalyses::all();
+      }
+    } else {
+      Only = explicitTarget(M);
+      if (hasExplicitTarget() && !Only)
+        return PreservedAnalyses::all();
+    }
     const char *Boundary = FromClang ? std::getenv("AURORA_KEEP_BOUNDARY") : nullptr;
     if (Single && FromClang) {
       if (!State || !State->matches(Only, Flags[Only])) {
         M.getContext().emitError("Aurora --single-marked: definition or profile changed during optimization");
         return PreservedAnalyses::all();
       }
-      if (StringRef(Single) == "baseline") {
+      if (Inventory || StringRef(Single) == "baseline") {
         // Return untouched optimized IR to the audit. opt will independently
         // recheck cardinality before applying the single selected profile.
         if (Boundary && !confirmBoundary(M, Only))
           return PreservedAnalyses::none();
-        errs() << "Aurora single-marked target-hex=" << toHex(Only->getName()) << "\n";
+        errs() << (Inventory ? "Aurora inventory " : "Aurora single-marked ")
+               << "target-hex=" << toHex(Only->getName()) << "\n";
         return Boundary ? PreservedAnalyses::none() : PreservedAnalyses::all();
       }
     }
@@ -1712,14 +1742,14 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
 };
 } // namespace
 extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
-  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.27.0", [](PassBuilder &P) {
+  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.28.0", [](PassBuilder &P) {
             // Do not change an ordinary compilation just because the plugin
             // was loaded. The driver opts in only for this compiler process.
             if (const auto *A = std::getenv("AURORA_CLANG_ANNOTATIONS");
                 A && StringRef(A) == "1") {
               std::shared_ptr<MarkedIdentity> State;
-              if (std::getenv("AURORA_SINGLE_MARKED"))
-                State = std::make_shared<MarkedIdentity>();
+              if (const char *Mode = std::getenv("AURORA_SINGLE_MARKED"))
+                State = std::make_shared<MarkedIdentity>(StringRef(Mode) == "inventory");
               if (State || std::getenv("AURORA_KEEP_BOUNDARY"))
                 P.registerPipelineStartEPCallback(
                     [State](ModulePassManager &PM, OptimizationLevel) {

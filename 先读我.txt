@@ -1,4 +1,4 @@
-AURORA   /   Swift + LLVM 21   ·   0.27.0
+AURORA   /   Swift + LLVM 21   ·   0.28.0
 适用于 macOS 的源码预览，独立实现，不是 Hikari 的完整移植版。
 
 01  只处理一个函数（推荐）
@@ -9,6 +9,12 @@ AURORA   /   Swift + LLVM 21   ·   0.27.0
 Plain/ 和 Only/ 分别保存静态库、链接后的独立客户端和目标函数汇编。
 检查同一优化输入的已定义函数集合，仅允许指定函数的 IR 函数体发生变化。
 表中比较的是机器指令，不是反编译器可读性评分，也不是加密强度。自选函数对照见第 15 节。
+
+多个 C 系列文件合起来只允许一个有效目标：
+  ./Aurora.command --library macosx MeterBuild --single-marked Engine/Tests/LibraryPeer.c Engine/Tests/SingleMarked.cpp
+只链接 MeterBuild/Only/libAurora.a。Plain/ 为对照，summary.json 列出成员和 SHA-256。
+零个或多个目标都失败。检查范围限于显式列出的文件，不是整个 Xcode 工作区。
+详见 README.md 的「一组源文件合起来只允许一个目标」。
 
 自己的 Swift 模块（也可按第 17 节直接使用可读签名）：先列出候选符号，选取单个完整 IR 名称，保留单引号：
   ./Engine/swift-module macosx AuroraScene Scan Sources/AuroraScene --explain
