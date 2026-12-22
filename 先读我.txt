@@ -1,4 +1,4 @@
-AURORA   /   Swift + LLVM 21   ·   0.8.0
+AURORA   /   Swift + LLVM 21   ·   0.8.1
 适用于 macOS 的源码预览，独立实现，不是 Hikari 的完整移植版。
 
 01  只处理一个函数（推荐）
@@ -34,14 +34,22 @@ SSA 不代表机器码不使用栈。函数体积、执行时间都可能增加�
 clang-module 需要同一个 LLVM 21 安装中的 Clang、opt、库和头文件。仅在本次编译进程中启用插件。
 默认直接输出 Module.o 和 Aurora.log。加 --ir 会先保存 Module.ll，再用它编译目标文件。
 本驱动一次处理一个源文件，采用 -O2，不覆盖原文件，暂不支持 LTO 或自动读取 Xcode 项目设置。
-未给 --only 时启用显式函数标记。C/C++ 支持 Clang annotate 的 sub、split、fla、fw，
+没有 --only 或 --rules 时才按源码正向标记选择函数。C/C++ 支持 Clang annotate 的 sub、split、fla、fw，
 以及相应 no 前缀；fw 映射到 wrap。多个标记取并集，否定优先，无正向目标时停止。
 也可包含 AuroraMarkers.h 并写 AURORA_FUNCTION(sub)。其它工具的注解不自动选中函数。
 Objective-C 方法使用 AURORA_METHOD(sub) 语句。示例 Sensor.m 还演示了显式兼容宏；
 它替代旧版 marker 声明，不会把普通同名函数调用自动删除。兼容宏与旧声明不要同时使用。
+Objective-C 单个方法（保留完整的 + 或 -、类名、方括号和冒号，用单引号保护空格）：
+  ./Engine/clang-module macosx OneMethod Engine/Tests/Sensor.m --only '+[Sensor offset:]' --ir
+  ./Engine/clang-module macosx ByMethod Engine/Tests/Sensor.m --rules Engine/Tests/Sensor.rules --ir
+第二条只处理 +[Sensor level:]，不改 +[Sensor offset:]。规则行直接写 sub +[Sensor level:]，
+不加引号。支持 Apple LLVM 内部方法名前的汇编标志字节；不接受只写 offset: 或模糊名称。
+如果可打印名称同时匹配两个定义，拒绝选择。普通 C++ 函数仍使用精确的 IR 符号名。
 已有带标记的 IR 可用 Engine/aurora 输入.ll 输出.ll --annotations。
 参考：https://github.com/HikariObfuscator/Hikari/wiki/Functions-Annotations
 这是部分标记兼容，不是完整 Hikari 实现。
+当前不支持 bcf、fco、indibr、strenc；所选函数使用这些正向标记时会报错，不会假装成功。
+这些步骤本来就未启用，其反向标记视为已满足，不会单独触发构建。
 
 03  直接试用
 需要完整版 Xcode（含 iOS SDK）、LLVM 21 和可用的 C++17 编译器。
@@ -88,14 +96,20 @@ Scene.o、Swift 模块和 interface/。只有列出符号时不生成 Result.ll 
 
 --explain 列出已定义函数、是否允许 wrap、或拒绝原因。这里只判断类型和指令能否处理，
 不保证每个 pass 都适用。例如仅含浮点运算的函数不能只选 sub。
---rules FILE 可以替代三个命令（aurora、swift-module、xcframework）的符号列表。
+--rules FILE 可以替代四个命令（aurora、swift-module、clang-module、xcframework）的符号列表。
 每行格式为“逗号分隔的步骤 空白 精确IR符号”，# 开头的行是注释，不执行 shell 展开。
 例如，保存以下两行到 example.rules：
     split,wrap curve
     sub,split,fla series
 用 ./Engine/aurora Engine/Tests/Integer.ll Result.ll --rules example.rules 测试。
 规则文件与 AURORA_PASSES 互斥。禁止空列表、重复符号、重复步骤和未知步骤。
-把 --rules 放在符号列表的位置，不能同时提供其他符号。V0.5 的直接符号参数继续可用。
+把 --rules 放在符号列表的位置，不能同时提供其他符号或 --only。
+  ./Engine/clang-module macosx ByCurve Engine/Tests/Curve.c --rules Engine/Tests/Curve.rules
+源码标记模式自动扣除否定项；显式模式（符号列表、--rules、--only）按指定集合处理，
+不会因正向标记扩大范围。如果某个步骤与源码中的否定标记冲突，整组失败，不发布部分结果。
+nosub 只禁止 sub；nosplit 禁止 split；nofla 同时禁止 fla 和 ssa；nofw 和 nowrap 均禁止 wrap。
+否定标记必须存在于输入 IR 中；不保证恢复优化时已丢失的标记或内联函数边界。
+V0.5 的直接符号参数继续可用。
 
 06  控制范围
 传统符号列表模式（不带 --only）AURORA_PASSES 默认 sub,split,fla,wrap，按固定顺序执行所选项：

@@ -1,4 +1,4 @@
-// Aurora 0.8: bounded numeric pipelines and local integer arithmetic edits.
+// Aurora 0.8.1: bounded numeric pipelines and local integer arithmetic edits.
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -404,6 +404,23 @@ void wrap(Function &F) {
   B.CreateRet(Call);
 }
 
+// Apple IR prefixes Objective-C method labels with an assembler-name
+// sentinel. Accept the exact printable method spelling, never a selector
+// substring. A collision between two spellings is not a unique selection.
+bool isMethodLabel(StringRef Name) {
+  return (Name.starts_with("+[") || Name.starts_with("-[")) &&
+         Name.ends_with("]") && Name.contains(' ');
+}
+Function *lookupTarget(Module &M, StringRef Name) {
+  auto *Exact = M.getFunction(Name);
+  if (!isMethodLabel(Name))
+    return Exact;
+  auto *Method = M.getFunction((Twine("\1") + Name).str());
+  if (Method && Exact)
+    return nullptr;
+  return Method ? Method : Exact;
+}
+
 struct Plan {
   Function *Fn;
   bool SSA = false;
@@ -416,9 +433,9 @@ bool addPlan(Module &M, SmallVectorImpl<Plan> &Work, StringRef Name,
     M.getContext().emitError(Twine("Aurora: ") + Name + ": " + Reason);
     return false;
   };
-  auto *Fn = M.getFunction(Name);
+  auto *Fn = lookupTarget(M, Name);
   if (!Fn)
-    return reject("unknown function");
+    return reject("unknown or ambiguous function");
   if (llvm::any_of(Work, [Fn](const Plan &P) { return P.Fn == Fn; }))
     return reject("duplicate function");
   Plan P{Fn};
@@ -444,6 +461,30 @@ bool addPlan(Module &M, SmallVectorImpl<Plan> &Work, StringRef Name,
     return reject("choose ssa or fla, not both");
   if (P.SSA)
     P.Fla = true;
+  Work.push_back(P);
+  return true;
+}
+
+// Source selection is opt-in. A negative marker wins regardless of declaration
+// order. Ignore other tools' attributes; fail on unknown Aurora-prefixed names.
+struct SourceFlags {
+  unsigned Enable = 0, Disable = 0;
+  SmallVector<IntrinsicInst *, 2> Markers;
+};
+using SourceMap = DenseMap<Function *, SourceFlags>;
+
+bool validatePlan(Module &M, Plan &P, const SourceFlags &Flags) {
+  Function *Fn = P.Fn;
+  auto reject = [&](const Twine &Reason) {
+    M.getContext().emitError(Twine("Aurora: ") + Fn->getName() + ": " + Reason);
+    return false;
+  };
+  // SSA is also flattening, and fw is an alias of wrap. A veto applies
+  // to that step only, not to other operations on the same function.
+  unsigned Mask = unsigned(P.Sub) | (unsigned(P.Split) << 1) |
+                  (unsigned(P.Fla) << 2) | (unsigned(P.Wrap) << 3);
+  if (Mask & Flags.Disable)
+    return reject("requested step conflicts with a negative annotation");
   StringRef Why = rejection(*Fn);
   if (!Why.empty()) {
     if (StringRef LocalWhy = localRejection(*Fn); !LocalWhy.empty())
@@ -454,27 +495,16 @@ bool addPlan(Module &M, SmallVectorImpl<Plan> &Work, StringRef Name,
   }
   if (P.Wrap && !canWrap(*Fn))
     return reject("wrapper ABI unsupported");
-  Work.push_back(P);
   return true;
 }
 
-// Source selection is opt-in. A negative marker wins regardless of declaration
-// order. Ignore other tools' attributes; fail on unknown Aurora-prefixed names.
-struct SourceFlags {
-  unsigned Enable = 0, Disable = 0;
-};
-
-bool readAnnotations(Module &M, SmallVectorImpl<Plan> &Work, Function *Only) {
+// Explicit selectors prepopulate Flags with exactly the requested functions.
+// Do not inspect or consume method markers from any other function.
+bool readAnnotations(Module &M, SourceMap &Flags, bool Automatic) {
   auto fail = [&](const Twine &Message) {
     M.getContext().emitError(Twine("Aurora annotations: ") + Message);
     return false;
   };
-  if ((!Only && std::getenv("AURORA_PASSES")) ||
-      std::getenv("AURORA_SYMBOLS") || std::getenv("AURORA_RULES_FILE"))
-    return fail("cannot combine source markers with other selectors");
-
-  DenseMap<Function *, SourceFlags> Flags;
-  SmallVector<IntrinsicInst *> Markers;
   auto collect = [&](Function *Fn, StringRef Name) -> bool {
     bool Strict = Name.consume_front("aurora:");
     bool Negative = Name.consume_front("no");
@@ -484,7 +514,11 @@ bool readAnnotations(Module &M, SmallVectorImpl<Plan> &Work, Function *Only) {
                    : Name == "fw" || Name == "wrap" ? 8
                                                     : 0;
     if (!Bit) {
-      if (Strict || Name == "bcf" || Name == "fco" || Name == "indibr")
+      bool Legacy = Name == "bcf" || Name == "fco" || Name == "indibr" ||
+                    Name == "strenc";
+      if (Legacy && Negative)
+        return true; // An unavailable step is already disabled.
+      if (Strict || Legacy)
         return fail(Twine("unsupported flag: ") + Name);
       return true;
     }
@@ -506,7 +540,7 @@ bool readAnnotations(Module &M, SmallVectorImpl<Plan> &Work, Function *Only) {
       if (!Record || Record->getNumOperands() < 2)
         return fail("malformed annotation");
       auto *Fn = dyn_cast<Function>(Record->getOperand(0)->stripPointerCasts());
-      if (!Fn || (Only && Only != Fn))
+      if (!Fn || (!Automatic && !Flags.count(Fn)))
         continue; // variables and non-selected functions
       StringRef Name;
       if (!getConstantStringInfo(Record->getOperand(1), Name))
@@ -519,7 +553,7 @@ bool readAnnotations(Module &M, SmallVectorImpl<Plan> &Work, Function *Only) {
   // Method markers are compiler intrinsics with a reserved prefix, never
   // ordinary functions identified merely by their spelling.
   for (auto &F : M) {
-    if (Only && Only != &F)
+    if (!Automatic && !Flags.count(&F))
       continue;
     for (auto &I : instructions(F)) {
       auto *II = dyn_cast<IntrinsicInst>(&I);
@@ -535,31 +569,15 @@ bool readAnnotations(Module &M, SmallVectorImpl<Plan> &Work, Function *Only) {
         return fail("marker must be an unused i32 annotation of zero");
       if (!collect(&F, Name))
         return false;
-      Markers.push_back(II);
+      Flags[&F].Markers.push_back(II);
     }
   }
-  if (!Only && Flags.empty())
+  if (Automatic && Flags.empty())
     return fail("no recognized function markers");
-  for (auto *II : Markers)
-    II->eraseFromParent();
+  return true;
+}
 
-  // Exact selection never adds a wrapper or expands to other flagged symbols.
-  // Honor negative source markers even under command-line selection.
-  if (Only) {
-    const char *Explicit = std::getenv("AURORA_PASSES");
-    const char *Default = rejection(*Only).empty() ? "sub,split,ssa" : "sub";
-    if (!addPlan(M, Work, Only->getName(), Explicit ? Explicit : Default))
-      return false;
-    auto P = Work.front();
-    if (P.Wrap)
-      return fail("--only does not create wrappers");
-    unsigned Mask =
-        unsigned(P.Sub) | (unsigned(P.Split) << 1) | (unsigned(P.Fla) << 2);
-    if (Mask & Flags.lookup(Only).Disable)
-      return fail("--only conflicts with a negative annotation");
-    return Work.size() == 1;
-  }
-
+bool planAnnotations(Module &M, SourceMap &Flags, SmallVectorImpl<Plan> &Work) {
   static constexpr const char *Names[] = {"sub", "split", "fla", "wrap"};
   for (auto &F : M) {
     auto It = Flags.find(&F);
@@ -578,7 +596,11 @@ bool readAnnotations(Module &M, SmallVectorImpl<Plan> &Work, Function *Only) {
     if (!addPlan(M, Work, F.getName(), Options))
       return false;
   }
-  return !Work.empty() || fail("all requested steps were disabled");
+  if (!Work.empty())
+    return true;
+  M.getContext().emitError(
+      "Aurora annotations: all requested steps were disabled");
+  return false;
 }
 
 bool readPlans(Module &M, SmallVectorImpl<Plan> &Work) {
@@ -652,18 +674,61 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
     SmallVector<Plan> Work;
     Function *Only = nullptr;
     if (const char *Name = std::getenv("AURORA_ONLY")) {
-      Only = M.getFunction(Name);
+      Only = lookupTarget(M, Name);
       if (!Only || Only->isDeclaration()) {
         M.getContext().emitError("--only requires one exact defined IR symbol");
         return PreservedAnalyses::all();
       }
     }
-    bool Annotated = FromClang || Only || std::getenv("AURORA_ANNOTATIONS");
-    if (Annotated) {
-      if (!readAnnotations(M, Work, Only))
-        return PreservedAnalyses::none();
-    } else if (!readPlans(M, Work))
+    bool Rules = std::getenv("AURORA_RULES_FILE");
+    bool Automatic =
+        !Only && ((FromClang && !Rules) || std::getenv("AURORA_ANNOTATIONS"));
+    if (((Automatic || Only) && (Rules || std::getenv("AURORA_SYMBOLS"))) ||
+        (Automatic && std::getenv("AURORA_PASSES")) ||
+        (Only && std::getenv("AURORA_ANNOTATIONS"))) {
+      M.getContext().emitError(
+          "Aurora: cannot combine source markers with other selectors");
       return PreservedAnalyses::all();
+    }
+    SourceMap Flags;
+    if (Only)
+      Flags.try_emplace(Only);
+    else if (!Automatic) {
+      if (!readPlans(M, Work))
+        return PreservedAnalyses::all();
+      for (const Plan &P : Work)
+        Flags.try_emplace(P.Fn);
+    }
+    if (!readAnnotations(M, Flags, Automatic))
+      return PreservedAnalyses::all();
+    if (Automatic && !planAnnotations(M, Flags, Work))
+      return PreservedAnalyses::all();
+
+    // A disabled method or a non-target must retain its complete body.
+    // Remove marker intrinsics only from selected definitions and before
+    // classifying their instruction shape. No transform runs until the
+    // entire selection has passed validation.
+    auto consume = [&](Function *F) {
+      for (auto *II : Flags[F].Markers)
+        II->eraseFromParent();
+    };
+    if (Only) {
+      consume(Only);
+      const char *Explicit = std::getenv("AURORA_PASSES");
+      const char *Default = rejection(*Only).empty() ? "sub,split,ssa" : "sub";
+      if (!addPlan(M, Work, Only->getName(), Explicit ? Explicit : Default))
+        return PreservedAnalyses::none();
+      if (Work.front().Wrap) {
+        M.getContext().emitError("--only does not create wrappers");
+        return PreservedAnalyses::none();
+      }
+    } else {
+      for (const Plan &P : Work)
+        consume(P.Fn);
+    }
+    for (Plan &P : Work)
+      if (!validatePlan(M, P, Flags[P.Fn]))
+        return PreservedAnalyses::none();
     auto &Log = FromClang ? errs() : outs();
     auto &AM = MA.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
     for (auto P : Work) {
@@ -705,7 +770,8 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
           << (P.Local ? " scope=local shape=ok" : "")
           << (P.SSA ? " ssa=1 promoted=" + std::to_string(Promoted) : "")
           << (Only        ? " source=only"
-              : Annotated ? " source=annotation"
+              : Automatic ? " source=annotation"
+              : Rules     ? " source=rules"
                           : "")
           << "\n";
     }
@@ -716,7 +782,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
 };
 } // namespace
 extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
-  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.8.0", [](PassBuilder &P) {
+  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.8.1", [](PassBuilder &P) {
             // Do not change an ordinary compilation just because the plugin
             // was loaded. The driver opts in only for this compiler process.
             if (const auto *A = std::getenv("AURORA_CLANG_ANNOTATIONS");

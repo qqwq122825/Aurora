@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-version=0.8.0
+version=0.8.1
 if [[ ${1:-} == --version ]]; then echo "aurora-swift-check $version"; exit 0; fi
 if [[ ${1:-} != --export && ${1:-} != --audit && $# -gt 1 ]]; then echo 'usage: Aurora.command [--version | --make-toolchain | --build-only | --plain | --numeric | --buffers | --clang | --audit NEW_DIRECTORY | --export NEW_DIRECTORY]' >&2; exit 2; fi
 case ${1:-} in ''|--make-toolchain|--build-only|--plain|--numeric|--buffers|--clang|--audit|--export) ;; *) echo 'Unknown option' >&2; exit 2;; esac

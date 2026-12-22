@@ -1,0 +1,3 @@
+# Apply just these two steps, irrespective of other positive annotations.
+sub marked_curve
+sub plain

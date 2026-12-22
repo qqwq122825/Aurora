@@ -1,4 +1,4 @@
-# Aurora 0.8.0
+# Aurora 0.8.1
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -33,5 +33,16 @@ C 示例：
 ```
 
 `--only` 不做模糊匹配，也不会把选择扩展到其他重载、内联副本或特化版本。目标不存在、不受支持或没有有效变换时，构建会失败。变换可能增加体积和运行时间；不要用它存放密钥或代替权限校验。
+
+## Objective-C 方法与逐函数规则
+
+```sh
+./Engine/clang-module macosx OneMethod Engine/Tests/Sensor.m --only '+[Sensor offset:]' --ir
+./Engine/clang-module macosx ByMethod Engine/Tests/Sensor.m --rules Engine/Tests/Sensor.rules --ir
+```
+
+第一条只选择 `+[Sensor offset:]`。第二条读取[示例规则](Engine/Tests/Sensor.rules)，只选择 `+[Sensor level:]`。两种方式互斥。普通 C++ 函数使用完整 IR 名称。
+
+源码中的否定标记对 `--only`、符号列表和 `--rules` 同样生效。例如 `nofla` 也会禁止 `ssa`，而 `nosub` 不影响其他步骤。如果任一显式规则冲突，整次构建失败，不输出部分结果。
 
 支持范围、逐函数规则、Objective-C 标记和 XCFramework 导出见[先读我](先读我.txt)。
