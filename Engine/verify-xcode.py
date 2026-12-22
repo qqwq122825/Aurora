@@ -114,6 +114,8 @@ def signature_consumer(src, tmp):
     pbx = project / 'project.pbxproj'
     original = pbx.read_text()
     pbx.write_text(original.replace('*/Curve.c', '*/Overloads.cpp').replace('Pair.cpp', 'Overloads.cpp'))
+    fixture = src / 'Engine/Tests/Overloads.cpp'
+    code = fixture.read_bytes()
     products = tmp / 'Signature Products'
     args = ['xcodebuild', '-project', project, '-target', 'AuroraSample',
             '-sdk', 'macosx', '-configuration', 'Release', 'ARCHS=' + HOST,
@@ -132,8 +134,17 @@ def signature_consumer(src, tmp):
                 src / 'Engine/Tests/OverloadClient.cpp', products / 'Release/libAuroraSample.a', '-o', exe)
         result = command(exe).strip()
         require(result == 'C++ overloads inputs=65536 mismatch=0', result)
+        require(' signatureChecked=1 ' in events[0], 'missing signature check')
         print('xcode: signature ' + result)
+        lib = products / 'Release/libAuroraSample.a'
+        before = lib.read_bytes()
+        fixture.write_bytes((src / 'Engine/Tests/Ambiguous.cpp').read_bytes())
+        log = command(*args, 'build', reject=True)
+        require('ambiguous signature' in log and (not lib.exists() or lib.read_bytes() == before),
+                'incremental build published an ambiguous signature')
+        print('xcode: signature collision rejected')
     finally:
+        fixture.write_bytes(code)
         pbx.write_text(original)
 
 

@@ -270,13 +270,15 @@ def build_ir(args, build, sdk, run):
         build.mkdir()
         front = {}
         flags = []
-        if args.single_marked or args.keep_boundary:
+        if args.single_marked or args.signature or args.keep_boundary:
             flags.append('-fpass-plugin=' + str(plugin))
             front['AURORA_CLANG_ANNOTATIONS'] = '1'
             if args.single_marked:
                 front['AURORA_SINGLE_MARKED'] = 'baseline'
             else:
                 front['AURORA_SIGNATURE' if args.signature else 'AURORA_ONLY'] = selection[-1]
+            if args.signature:
+                front['AURORA_SIGNATURE_BASELINE'] = '1'
             if args.keep_boundary:
                 front['AURORA_KEEP_BOUNDARY'] = 'baseline'
         compile_clang_ir(args, build, sdk, run, flags, front)
@@ -289,6 +291,8 @@ def build_ir(args, build, sdk, run):
         matches = [line.split('\t', 1)[0] for line in listing.splitlines()
                    if line.endswith('\tsignature=' + args.signature)]
         require(len(matches) == 1, 'cannot confirm a unique signature')
+        if not args.swift:
+            require(args.only == matches[0], 'signature identity differs from optimized IR')
         args.only = matches[0]
     if args.single_marked:
         require(' selection=single-marked profile=markers source=only' in log,
@@ -347,6 +351,11 @@ def audit(args, out):
                 print(proc.stdout.decode(errors='replace'), file=log)
             print('stderr:', proc.stderr.decode(errors='replace'), file=log)
         require(not proc.returncode, proc.stderr.decode(errors='replace') or 'failed: ' + str(cmd[0]))
+        if settings.get('AURORA_SIGNATURE_BASELINE'):
+            targets = re.findall(rb'^Aurora signature target-hex=([0-9A-Fa-f]+)$',
+                                 proc.stderr, re.M)
+            require(len(targets) == 1, 'missing unique signature confirmation')
+            args.only = bytes.fromhex(targets[0].decode('ascii')).decode()
         if settings.get('AURORA_SINGLE_MARKED') == 'baseline':
             # Only accept the plugin's verified identity, never infer a winner
             # from changed bodies or the last line of a compiler diagnostic.
@@ -449,7 +458,7 @@ def render(out, report):
     plain, only = report['builds'].values()
     comparison = report['comparison']
     heading = '相同' if comparison['archive']['target_equal'] else '不同'
-    md = ['# Aurora 0.33.0 · 单函数静态对照', '',
+    md = ['# Aurora 0.34.0 · 单函数静态对照', '',
           f'**静态库中目标符号的指令字节{heading}。** 统一使用同一份优化后的 IR 和同一后端。',
           f'共 {report["defined"]} 个原始函数定义，只有指定函数的 IR 发生变化，未增删函数。', '',
           '~~~text', *([report['signature']] if report['signature'] else []), report['symbol'], report['stats'].strip(), '~~~', '',

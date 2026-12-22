@@ -1,4 +1,4 @@
-# Aurora 0.33.0
+# Aurora 0.34.0
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -285,6 +285,10 @@ cat MeterLegacy/summary.json
 ~~~
 
 签名匹配是 Aurora 的扩展，与 **--only** 二选一。它比较整个字符串，包括空格、类型、参数标签和模块名，不按前缀或通配符匹配。同名签名可能对应多个 ABI 入口；此时不自动选择第一个，请按下节改用原始符号。只统计当前模块内的定义，不会隐式选择其他模块、调用者或内联代码。签名显示依赖构建主机的工具链，跨版本请重新查询。
+
+从 0.34.0 起，单文件 C++ 的 `--signature` 在优化前和优化后都必须唯一，并且仍是同一个 LLVM 定义。两个入口显示为相同签名时，即使其中之一随后被内联，也不能自动选中剩下的那个。可用 `--before-inline` 和 `--explain` 对比两个阶段，或运行 `./Aurora.command --signatures` 复现[冲突样例](Engine/Tests/Ambiguous.cpp)。直接编译时日志须含 `signatureChecked=1`；使用缓存插件时请先重新构建。此检查本身不改变内联策略。
+
+上述规则也适用于 Xcode 的 signature 模式和 C++ 源码的 `--audit`。Swift 和直接传入的 LLVM IR 只能检查收到的 IR，不能追溯优化前的签名。已有的多文件 `--library` 继续使用跨文件检查。
 
 C++ 查询只生成 Module.ll 和 Functions.txt，不生成目标文件。签名对照在 Build/Functions.txt 中保留选择依据，在 summary.json 中分别记录 signature、symbol 和 changed。源码否定标记仍然有效。Xcode 的 C++ 接入见[签名模式](Xcode/README.md)。
 

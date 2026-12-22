@@ -1,4 +1,4 @@
-// Aurora 0.33.0: bounded numeric pipelines and local integer arithmetic edits.
+// Aurora 0.34.0: bounded numeric pipelines and local integer arithmetic edits.
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
@@ -1337,9 +1337,11 @@ bool singleMarked(Module &M, SourceMap &Flags, SmallVectorImpl<Plan> &Work,
 // WeakVH becomes null on deletion instead of following a replacement.
 // Keep only scalar settings and the original identity, never marker pointers.
 // This guard does not inject attributes or change inlining policy.
-struct MarkedIdentity {
-  explicit MarkedIdentity(bool Inventory) : Inventory(Inventory) {}
-  const bool Inventory;
+enum class SelectionKind { Marked, Inventory, Signature };
+
+struct SelectionIdentity {
+  explicit SelectionIdentity(SelectionKind Kind) : Kind(Kind) {}
+  const SelectionKind Kind;
   bool Failed = true;
   bool Peer = false;
   WeakVH Original;
@@ -1358,8 +1360,8 @@ struct MarkedIdentity {
 static constexpr StringLiteral BoundaryKey("aurora.pending-boundary");
 
 struct CheckSelectionPass : PassInfoMixin<CheckSelectionPass> {
-  explicit CheckSelectionPass(std::shared_ptr<MarkedIdentity> State) : State(State) {}
-  std::shared_ptr<MarkedIdentity> State;
+  explicit CheckSelectionPass(std::shared_ptr<SelectionIdentity> State) : State(State) {}
+  std::shared_ptr<SelectionIdentity> State;
 
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
     auto reject = [&](StringRef Why) {
@@ -1372,11 +1374,24 @@ struct CheckSelectionPass : PassInfoMixin<CheckSelectionPass> {
         std::getenv("AURORA_SYMBOLS"))
       return reject("expected one target or one active annotation");
     Function *Chosen = nullptr;
-    if (State) {
+    if (State && State->Kind == SelectionKind::Signature) {
+      // Two distinct ABI names may demangle to the same signature. Never
+      // let inlining or dead-code removal break the tie for the user.
+      State->Failed = true;
+      Chosen = explicitTarget(M);
+      if (!Chosen)
+        return PreservedAnalyses::all();
+      State->Original = Chosen;
+      State->Name = Chosen->getName().str();
+      State->Failed = false;
+      if (!std::getenv("AURORA_KEEP_BOUNDARY"))
+        return PreservedAnalyses::all();
+    } else if (State) {
       State->Failed = true;
       SourceMap Flags;
       SmallVector<Plan> Work;
-      if (!singleMarked(M, Flags, Work, Chosen, State->Inventory))
+      if (!singleMarked(M, Flags, Work, Chosen,
+                        State->Kind == SelectionKind::Inventory))
         return PreservedAnalyses::all();
       State->Peer = !Chosen;
       if (State->Peer) {
@@ -1464,9 +1479,9 @@ void explainSource(const SourceFlags &Flags) {
 }
 
 struct AuroraPass : PassInfoMixin<AuroraPass> {
-  explicit AuroraPass(bool Clang = false, std::shared_ptr<MarkedIdentity> State = {})
+  explicit AuroraPass(bool Clang = false, std::shared_ptr<SelectionIdentity> State = {})
       : FromClang(Clang), State(State) {}
-  std::shared_ptr<MarkedIdentity> State;
+  std::shared_ptr<SelectionIdentity> State;
   bool FromClang;
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &MA) {
     if (const char *Mode = std::getenv("AURORA_QUERY")) {
@@ -1574,6 +1589,22 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
         return PreservedAnalyses::all();
     }
     const char *Boundary = FromClang ? std::getenv("AURORA_KEEP_BOUNDARY") : nullptr;
+    const bool CheckedSignature =
+        FromClang && !Single && std::getenv("AURORA_SIGNATURE");
+    if (CheckedSignature) {
+      if (!State || State->Kind != SelectionKind::Signature || !Only ||
+          State->Original != Only || State->Name != Only->getName()) {
+        M.getContext().emitError("Aurora: signature definition changed during optimization");
+        return PreservedAnalyses::all();
+      }
+      // An audit needs the unchanged optimized module for both clients.
+      if (std::getenv("AURORA_SIGNATURE_BASELINE")) {
+        if (Boundary && !confirmBoundary(M, Only))
+          return PreservedAnalyses::none();
+        errs() << "Aurora signature target-hex=" << toHex(Only->getName()) << "\n";
+        return Boundary ? PreservedAnalyses::none() : PreservedAnalyses::all();
+      }
+    }
     if (Single && FromClang) {
       if (!State || !State->matches(Only, Flags[Only])) {
         M.getContext().emitError(Inventory ? "Aurora --library: definition or profile changed during optimization"
@@ -1834,6 +1865,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
           << (P.Local ? " scope=local shape=ok" : "")
           << (P.Local && P.Split ? " partition=ok" : "")
           << (P.SSA ? " ssa=1 promoted=" + std::to_string(Promoted) : "")
+          << (CheckedSignature ? " signatureChecked=1" : "")
           << (Single ? " selection=single-marked" : "")
           << (FromMarkers ? " profile=markers" : "")
           << (Only        ? " source=only"
@@ -1850,14 +1882,18 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
 };
 } // namespace
 extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
-  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.33.0", [](PassBuilder &P) {
+  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.34.0", [](PassBuilder &P) {
             // Do not change an ordinary compilation just because the plugin
             // was loaded. The driver opts in only for this compiler process.
             if (const auto *A = std::getenv("AURORA_CLANG_ANNOTATIONS");
                 A && StringRef(A) == "1") {
-              std::shared_ptr<MarkedIdentity> State;
+              std::shared_ptr<SelectionIdentity> State;
               if (const char *Mode = std::getenv("AURORA_SINGLE_MARKED"))
-                State = std::make_shared<MarkedIdentity>(StringRef(Mode) == "inventory");
+                State = std::make_shared<SelectionIdentity>(
+                    StringRef(Mode) == "inventory" ? SelectionKind::Inventory
+                                                  : SelectionKind::Marked);
+              else if (std::getenv("AURORA_SIGNATURE"))
+                State = std::make_shared<SelectionIdentity>(SelectionKind::Signature);
               if (State || std::getenv("AURORA_KEEP_BOUNDARY"))
                 P.registerPipelineStartEPCallback(
                     [State](ModulePassManager &PM, OptimizationLevel) {

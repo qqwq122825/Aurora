@@ -59,6 +59,8 @@ def test(tmp):
                 opts = [] if swift else ['--ir']
                 log = run(*tool, root/folder, source, *opts, '-enable-subobf', '-sub_ops=mul', selector, text)
                 require(log.count('source=only') == 1 and 'Aurora ' + name + ' sub=1 ' in log, log)
+                if not swift and selector == '--signature':
+                    require(' signatureChecked=1 ' in log, 'missing signature identity check')
                 require((root/folder/obj).stat().st_size, 'missing object')
             # Swift frontend invocations may use different temporary paths.
             def bodies(folder):
@@ -73,6 +75,27 @@ def test(tmp):
                     run('xcrun', 'clang++', '-std=c++17', '-O2', SRC/'OverloadClient.cpp',
                         root/'Readable'/obj, '-o', exe)
                 require(run(exe).strip() == lang + ' overloads inputs=65536 mismatch=0', 'client mismatch')
+
+    # A readable signature is ambiguous before inlining, unique afterward.
+    # It must be rejected even if the optimized listing shows one candidate.
+    ambiguous_source = SRC/'Ambiguous.cpp'
+    for sdk in ('macosx', 'iphonesimulator', 'iphoneos'):
+        base = tmp/sdk
+        tool = ['./clang-module', sdk]
+        early = run(*tool, base/'Before', ambiguous_source, '--before-inline')
+        late = run(*tool, base/'After', ambiguous_source, '--explain')
+        require(early.count('\tsignature=' + CPP) == 2 and late.count('\tsignature=' + CPP) == 1,
+                'expected a disappearing second ABI definition')
+        bad = base/'ambiguous'
+        run(*tool, bad, ambiguous_source, '--signature', CPP, '--ir',
+            reject=bad, error='ambiguous signature')
+        raw = run(*tool, base/'Exact', ambiguous_source, '--only', '_ZN5Meter5scaleEjj')
+        require(raw.count(' source=only') == 1, 'exact raw selection must remain usable')
+    bad = tmp/'ambiguous-audit'
+    run('../Aurora.command', '--audit', bad, '--source', ambiguous_source, '--signature', CPP,
+        reject=bad, error='ambiguous signature')
+    print('PASS signature identity: sdk=3 early=2 late=1 rejected=4 exact=3')
+
 
     # Two ABI variants display the same text. Neither may win by position.
     collision = tmp/'collision.ll'

@@ -10,7 +10,7 @@ usage() {
 [[ $# -ge 3 ]] || usage
 sdk=$1; out=$2; src=$3; shift 3
 ir=no; selection=annotation; arch=; minOS=; legacy=; arc=no
-unset AURORA_KEEP_BOUNDARY AURORA_SIGNATURE AURORA_CALLER AURORA_ONLY AURORA_SYMBOLS AURORA_RULES_FILE
+unset AURORA_SIGNATURE_BASELINE AURORA_KEEP_BOUNDARY AURORA_SIGNATURE AURORA_CALLER AURORA_ONLY AURORA_SYMBOLS AURORA_RULES_FILE
 source "$root/hikari-options.sh"
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -140,8 +140,14 @@ if ! AURORA_CLANG_ANNOTATIONS=1 "$compiler" "${flags[@]}" "$dialect" -I "$root" 
     cat "$work/Aurora.log" >&2
     exit 1
 fi
-cat "$work/Aurora.log"
 verify_marker_profile "$work/Aurora.log"
+if [[ -n ${AURORA_SIGNATURE:-} ]]; then
+    [[ $(grep -c '^Aurora .* source=' "$work/Aurora.log") == 1 ]] &&
+        grep -Eq '^Aurora .* signatureChecked=1( profile=markers)? source=only$' "$work/Aurora.log" || {
+            echo 'Missing pre-optimization signature check. Rebuild the Aurora plugin.' >&2
+            exit 1
+        }
+fi
 if [[ -n ${AURORA_KEEP_BOUNDARY:-} ]]; then
     grep -q '^Aurora boundary .* directCalls=[1-9]' "$work/Aurora.log" || {
         echo '未确认调用边界，未发布目标文件。请重新构建插件。' >&2; exit 1; }
@@ -153,5 +159,6 @@ if [[ $ir == yes ]]; then
     "$llvm/bin/clang" "${backend_flags[@]}" -Xclang -disable-llvm-passes -x ir -c "$work/Module.ll" -o "$work/Module.o"
 fi
 test -s "$work/Module.o"
+cat "$work/Aurora.log"
 mkdir "$out"
 mv "$work"/Module.* "$work/Aurora.log" "$out/"
