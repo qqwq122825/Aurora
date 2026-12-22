@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-version=0.35.5
+version=0.35.6
 if [[ ${1:-} == --version ]]; then echo "aurora-swift-check $version"; exit 0; fi
 if [[ ${1:-} != --library && ${1:-} != --export && ${1:-} != --audit && ${1:-} != --review && $# -gt 1 ]]; then echo 'usage: Aurora.command [--version | --make-toolchain | --build-only | --plain | --numeric | --cmake | --reductions | --simd | --buffers | --local-split | --boundary | --signatures | --sub | --split | --fw | --clang | --hikari-methods | --xcode | --library SDK NEW_DIRECTORY {--single-marked | --only SYMBOL --from-markers | --signature TEXT --from-markers} [--hikari-methods STEPS] SOURCES... | --audit NEW_DIRECTORY [OPTIONS] | --review AUDIT_DIRECTORY [--scope] [--relocations] | --export NEW_DIRECTORY]' >&2; exit 2; fi
 case ${1:-} in ''|--make-toolchain|--build-only|--plain|--numeric|--cmake|--reductions|--simd|--buffers|--local-split|--boundary|--signatures|--sub|--split|--fw|--clang|--hikari-methods|--xcode|--library|--audit|--review|--export) ;; *) echo 'Unknown option' >&2; exit 2;; esac

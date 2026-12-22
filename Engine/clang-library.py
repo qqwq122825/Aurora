@@ -16,7 +16,7 @@ HERE = Path(__file__).resolve().parent
 BIN = Path(os.environ.get('LLVM_ROOT', '/opt/homebrew/opt/llvm@21')) / 'bin'
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE))
-from instruction_review import check, definitions, sha
+from instruction_review import check, definitions, library_identity, sha
 
 CXX = {'.cc', '.cpp', '.cxx', '.mm'}
 OBJC = {'.m', '.mm'}
@@ -34,9 +34,28 @@ def run(*cmd, settings=None):
     if p.returncode:
         raise ValueError(diagnostics.strip() or 'failed: ' + str(cmd[0]))
     for line in diagnostics.splitlines():
-        if not line.startswith('Aurora inventory '):
+        if not line.startswith(('Aurora inventory ', 'Aurora labels ')):
             print(line, file=sys.stderr)
     return p.stdout, diagnostics
+
+
+def signature_lists(diag):
+    """Require two complete, ordered records even for a peer with no labels."""
+    lines = iter(line for line in diag.splitlines() if line.startswith('Aurora labels '))
+    stages = {}
+    for stage in ('early', 'optimized'):
+        rows = []
+        for line in lines:
+            if line == f'Aurora labels {stage} count={len(rows)}':
+                break
+            match = re.fullmatch(r'Aurora labels ' + stage + r' ([\dA-Fa-f]+) ([\dA-Fa-f]+)', line)
+            check(match, 'invalid library signature record')
+            rows.append([bytes.fromhex(x).decode() for x in match.groups()])
+        else:
+            raise ValueError('missing library signature records; rebuild the plugin')
+        stages[stage] = rows
+    check(next(lines, None) is None, 'extra library signature records')
+    return stages
 
 
 def scan(src, ir, flags, plugin, args):
@@ -62,14 +81,17 @@ def scan(src, ir, flags, plugin, args):
     if args.from_markers:
         settings['AURORA_FROM_MARKERS'] = '1'
         settings['AURORA_ONLY' if args.only else 'AURORA_SIGNATURE'] = args.selector
+    if args.signature:
+        settings['AURORA_LIBRARY_EVIDENCE'] = '1'
     _, diag = run(driver, *flags, *options, '-fpass-plugin=' + str(plugin),
                   '-S', '-emit-llvm', src, '-o', ir, settings=settings)
     # The plugin checks identity before and after optimization. Empty and
     # failed inventories are different; a stale plugin is not an empty unit.
     records = re.findall(r'^Aurora inventory (.*)$', diag, re.M)
     check(len(records) == 1, 'missing or ambiguous inventory: ' + str(src))
+    labels = signature_lists(diag) if args.signature else None
     if records[0] == 'peer':
-        return None, counts
+        return None, counts, labels
     match = re.fullmatch(r'target-hex=([A-Fa-f0-9]+)', records[0])
     check(match, 'invalid inventory: ' + str(src))
     name = bytes.fromhex(match[1]).decode('ascii')
@@ -78,7 +100,7 @@ def scan(src, ir, flags, plugin, args):
     check(name and name.isprintable(), 'unsupported symbol spelling')
     if args.only:
         check(name == args.selector, 'inventory returned a different symbol')
-    return name, counts
+    return name, counts, labels
 
 
 def build(args, tmp, dest):
@@ -92,10 +114,12 @@ def build(args, tmp, dest):
     inputs = []
     targets = []
     per_file = []
+    inventories = []
     totals = Counter()
     for i, src in enumerate(args.sources):
         ir = tmp / f'unit{i:04}.ll'
-        name, counts = scan(src, ir, flags, plugin, args)
+        name, counts, labels = scan(src, ir, flags, plugin, args)
+        inventories.append(labels)
         per_file.append(counts)
         totals.update(counts)
         inputs.append(ir)
@@ -189,6 +213,14 @@ def build(args, tmp, dest):
                                    value=args.selector, from_markers=True)
     if args.hikari_methods:
         report['hikari_methods'] = dict(sorted(totals.items()))
+    if args.signature:
+        records = [dict(member=m['member'], plain_sha256=m['plain_sha256'], **labels)
+                   for m, labels in zip(members, inventories)]
+        data = (json.dumps(records, ensure_ascii=False, indent=2) + '\n').encode()
+        report['library_schema'] = 2
+        report['signature_inventory_sha256'] = sha(data)
+        library_identity(report, data)
+        (dest/'Signatures.json').write_bytes(data)
     (dest/'summary.json').write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n')
     return name
 

@@ -1,4 +1,4 @@
-# Aurora 0.35.5
+# Aurora 0.35.6
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -209,6 +209,19 @@ python3 Engine/verify-library.py
 ```
 
 这两次选择同一个二元重载。输入顺序不同，归档成员编号可以不同，按 `source` 对应的对象摘要应相同。查看 `summary.json` 的 `selection`（输入方式和原文）、`target`（实际符号）、`selected`（归档成员）和各成员的 `changed`。生产应用只链接一份 `Only/libAurora.a`。
+
+**如何离线核对多文件库中的重载（0.35.6）**
+
+```sh
+./Aurora.command --review MeterOne --scope
+cat MeterOne/Signatures.json
+```
+
+使用 `--library --signature` 时，插件在原有的两次查找中分别记录每个翻译单元里能显示完整签名的函数定义，包含未选中和被禁用的重载。无需第二次编译源码。每个成员在 `Signatures.json` 中都有 `early` 和 `optimized` 两份清单；只有 C 函数时可以为空。每行是原始符号和完整签名。清单可能含内部名称，应用链接只需要静态库，不要把清单当成运行资源。
+
+新版签名库使用 `library_schema: 2`。普通复核和严格复核都校验清单摘要、归档成员顺序、每个对照对象的摘要，以及两次查找是否在整个库中各有且仅有一个匹配项，且均对应报告中的同一成员和原始符号。成功时 `signature.status` 为 `verified`，`signature.labels` 为两阶段记录的签名总数，不是选中数量。复核不执行库或调用编译器，不证明来源真实性。
+
+**兼容性**：旧签名库没有保存两阶段清单，普通复核会标为 `unverified-legacy`，仍检查对象和 IR；`--scope` 返回 2，需要重新构建。设置了 `AURORA_PLUGIN` 时请重建旧插件，否则新版签名库会拒绝缺失的记录。按原始名称和单一标记构建的库不新增清单。
 
 也可以用 C 函数名或完整 Objective-C 方法名。保留函数本地参数和否定标记，不向整个库强制应用步骤：
 

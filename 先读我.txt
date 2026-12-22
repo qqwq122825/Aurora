@@ -1,4 +1,4 @@
-AURORA   /   Swift + LLVM 21   ·   0.35.5
+AURORA   /   Swift + LLVM 21   ·   0.35.6
 适用于 macOS 的源码预览，独立实现，不是 Hikari 的完整移植版。
 
 01  只处理一个函数（推荐）
@@ -7,6 +7,7 @@ AURORA   /   Swift + LLVM 21   ·   0.35.5
 示例默认只处理 PreviewCurve.level(_:)。无需修改系统编译器或者全局开启。
 双击「单函数对照.command」生成 SingleFunctionAudit，打开 REPORT.md。
 按签名审计的报告会离线核对完整签名和原始符号。新版还核对清单摘要，Swift 同时检查优化前后两份清单。
+多文件静态库用完整签名选择时，需保留 Signatures.json 以复核全库优化前后唯一性。旧签名库只做普通复核，严格模式需重建。
 已生成报告可用 ./Aurora.command --review 报告目录 只读复核。source-swap 仅表示源寄存器互换，不代表更难阅读。
 链接后非目标函数有变化时，可加 --relocations 核对两份归档中的重定位位置。这不判定语义等价。
 也可执行 ./Aurora.command --audit 新目录。需要 Apple Silicon Mac、Python 3 和下述编译环境。

@@ -1,4 +1,4 @@
-// Aurora 0.35.5: bounded numeric pipelines and local integer arithmetic edits.
+// Aurora 0.35.6: bounded numeric pipelines and local integer arithmetic edits.
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
@@ -725,13 +725,23 @@ std::string displaySignature(StringRef Name) {
 
 // A peer translation unit need not contain the requested signature.
 // Keep "not present here" distinct from an ambiguous match.
-bool findSignature(Module &M, StringRef Text, Function *&Found) {
+bool findSignature(Module &M, StringRef Text, Function *&Found, StringRef Phase = {}) {
   Found = nullptr;
-  // Count *all* definitions, even those ineligible for the requested
-  // passes. A veto or a pass change must never disambiguate an overload.
+  // Only the library driver requests saved evidence. Record the actual
+  // lookup, including ineligible overloads, not a second frontend build.
+  const bool Trace = !Phase.empty() && std::getenv("AURORA_LIBRARY_EVIDENCE");
+  unsigned Count = 0;
   if (!Text.empty())
     for (auto &F : M) {
-      if (F.isDeclaration() || displaySignature(F.getName()) != Text)
+      if (F.isDeclaration())
+        continue;
+      auto Label = displaySignature(F.getName());
+      if (Trace && !Label.empty()) {
+        errs() << "Aurora labels " << Phase << " " << toHex(F.getName())
+               << " " << toHex(Label) << "\n";
+        ++Count;
+      }
+      if (Label != Text)
         continue;
       if (Found) {
         M.getContext().emitError("ambiguous signature; use --only with an IR symbol");
@@ -739,6 +749,9 @@ bool findSignature(Module &M, StringRef Text, Function *&Found) {
       }
       Found = &F;
     }
+  // A zero count is meaningful: a C peer may have no demangled names.
+  if (Trace)
+    errs() << "Aurora labels " << Phase << " count=" << Count << "\n";
   return true;
 }
 
@@ -1270,7 +1283,7 @@ bool hasExplicitTarget() {
 // Inventory permits a successful null selection (an ordinary peer), never
 // an invalid profile. The single-file driver still requires one definition.
 bool singleMarked(Module &M, SourceMap &Flags, SmallVectorImpl<Plan> &Work,
-                  Function *&Chosen, bool Inventory) {
+                  Function *&Chosen, bool Inventory, StringRef Phase) {
   Chosen = nullptr;
   const bool Explicit = hasExplicitTarget();
   const bool FromMarkers = std::getenv("AURORA_FROM_MARKERS") != nullptr;
@@ -1293,7 +1306,7 @@ bool singleMarked(Module &M, SourceMap &Flags, SmallVectorImpl<Plan> &Work,
     if (const char *Sig = std::getenv("AURORA_SIGNATURE")) {
       if (Raw || !*Sig)
         return fail("expected one exact signature or symbol");
-      if (!findSignature(M, Sig, Chosen))
+      if (!findSignature(M, Sig, Chosen, Phase))
         return false;
     } else {
       if (!Raw || !*Raw)
@@ -1431,7 +1444,7 @@ struct CheckSelectionPass : PassInfoMixin<CheckSelectionPass> {
       } else {
         SmallVector<Plan> Work;
         if (!singleMarked(M, Flags, Work, Chosen,
-                          State->Kind == SelectionKind::Inventory))
+                          State->Kind == SelectionKind::Inventory, "early"))
           return PreservedAnalyses::all();
         State->Peer = !Chosen;
         if (State->Peer) {
@@ -1632,7 +1645,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
     bool Inventory = Single && FromClang && StringRef(Single) == "inventory";
     Function *Only = nullptr;
     if (Single) {
-      if (!singleMarked(M, Flags, Work, Only, Inventory))
+      if (!singleMarked(M, Flags, Work, Only, Inventory, "optimized"))
         return PreservedAnalyses::all();
       if (Inventory && !Only) {
         if (State && State->Peer)
@@ -1963,7 +1976,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
 };
 } // namespace
 extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
-  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.35.5", [](PassBuilder &P) {
+  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.35.6", [](PassBuilder &P) {
             // Do not change an ordinary compilation just because the plugin
             // was loaded. The driver opts in only for this compiler process.
             if (const auto *A = std::getenv("AURORA_CLANG_ANNOTATIONS");

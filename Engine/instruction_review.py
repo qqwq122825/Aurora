@@ -438,6 +438,59 @@ def review(root, report, scope=False, relocations=False):
     return result
 
 
+def library_identity(report, data):
+    """Match the exact overload across every unit at both compiler stages."""
+    check(sha(data) == report['signature_inventory_sha256'], 'signature inventory digest mismatch')
+    inventory = json.loads(data)
+    members = report['members']
+    check(isinstance(inventory, list) and len(inventory) == len(members),
+          'incomplete library signature inventory')
+    label = report['selection']['value']
+    expected = [(report['selected'], report['target'])]
+    counts = {}
+    for stage in ('early', 'optimized'):
+        matches = []
+        count = 0
+        for unit, member in zip(inventory, members):
+            check(isinstance(unit, dict) and unit['member'] == member['member']
+                  and unit['plain_sha256'] == member['plain_sha256'],
+                  'signature inventory member mismatch')
+            rows = unit[stage]
+            check(isinstance(rows, list), 'missing library signature list')
+            names = set()
+            for row in rows:
+                check(isinstance(row, list) and len(row) == 2 and
+                      all(isinstance(x, str) and x and x.isprintable() for x in row)
+                      and row[0] not in names, 'invalid library signature row')
+                names.add(row[0])
+                if row[1] == label:
+                    matches.append((unit['member'], row[0]))
+            count += len(rows)
+        check(matches == expected, 'library signature mismatch: ' + stage)
+        counts[stage] = count
+    return dict(status='verified', text=label, members=len(members), labels=counts)
+
+
+def library_selection(root, report, strict):
+    spec = report.get('selection', {})
+    check(isinstance(spec, dict), 'invalid library selector')
+    if 'selection' in report:
+        check(spec['from_markers'] is True and spec['mode'] in ('only', 'signature')
+              and isinstance(spec['value'], str) and spec['value'] and spec['value'].isprintable()
+              and (spec['mode'] != 'only' or spec['value'] == report['target']),
+              'inconsistent selector')
+    path = root/'Signatures.json'
+    if report.get('library_schema') == 2:
+        check(spec.get('mode') == 'signature', 'unsupported library format')
+        return library_identity(report, read(path))
+    check('signature_inventory_sha256' not in report and not path.is_symlink() and not path.exists(),
+          'unexpected signature inventory')
+    if spec.get('mode') == 'signature':
+        check(not strict, 'legacy library lacks signature evidence; rebuild to verify scope')
+        return dict(status='unverified-legacy', text=spec['value'])
+    return None
+
+
 def review_library(root, report, strict):
     """Validate the archived bytes, not paths, commands or disassembly from the report."""
     import sys
@@ -450,7 +503,7 @@ def review_library(root, report, strict):
 
     current = 'library_schema' in report or 'selected_ir_sha256' in report
     if current:
-        check(type(report['library_schema']) is int and report['library_schema'] == 1,
+        check(type(report['library_schema']) is int and report['library_schema'] in (1, 2),
               'unsupported library format')
     sdk = report['sdk']
     triples = {'macosx': TARGET, 'iphoneos': 'arm64-apple-ios16.0',
@@ -462,11 +515,7 @@ def review_library(root, report, strict):
     names = [f'unit{i:04}.o' for i in range(len(members))]
     check([m['member'] for m in members] == names and chosen in names, 'invalid member order')
     check(all(m['changed'] is (m['member'] == chosen) for m in members), 'wrong changed member')
-    if 'selection' in report:
-        spec = report['selection']
-        check(spec['from_markers'] is True and spec['mode'] in ('only', 'signature')
-              and isinstance(spec['value'], str) and spec['value']
-              and (spec['mode'] != 'only' or spec['value'] == target), 'inconsistent selector')
+    evidence = library_selection(root, report, strict)
     ir, snapshots = [], []
     for kind in ('Plain', 'Only'):
         folder = root/kind
@@ -496,18 +545,21 @@ def review_library(root, report, strict):
     changed = sorted(n for n in a if n != target and a[n] != b[n])
     check(not strict or not changed, 'neighbor bytes changed: '+', '.join(changed))
     left, right = a[target], b[target]
-    return dict(symbol=target, sdk=sdk, selected=chosen, runtime='not-run',
+    result = dict(symbol=target, sdk=sdk, selected=chosen, runtime='not-run',
                 verification='archive-members', ir='full-digest' if current else 'definitions-only',
                 target_equal=left == right, target_bytes={'Plain': len(left), 'Only': len(right)},
                 scope=dict(definitions=len(a), unchanged_members=len(names)-1,
                            unchanged_neighbors=len(a)-1-len(changed), other_changes=changed))
+    if evidence is not None:
+        result['signature'] = evidence
+    return result
 
 
 def main():
     parser = argparse.ArgumentParser(prog='./Aurora.command --review')
     parser.add_argument('directory', type=Path)
     parser.add_argument('--scope', action='store_true',
-                        help='check legacy audit scope or require unchanged neighbors in a library')
+                        help='check legacy audit scope; libraries require unchanged neighbors and evidence for signature selectors')
     parser.add_argument('--relocations', action='store_true',
                         help='check linked peer differences against both arm64 object relocation tables')
     args = parser.parse_args()

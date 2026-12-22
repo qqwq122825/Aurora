@@ -246,6 +246,46 @@ def shared_methods(tmp):
     print('shared methods: PASS sdk=3 reference=ok clients=2 CRLF=ok ordinary=65536 rejected=13')
 
 
+def check_library_signature(out):
+    summary, records = out/'summary.json', out/'Signatures.json'
+    old, snapshot = summary.read_bytes(), records.read_bytes()
+    data = json.loads(old)
+    if not data['triple'].startswith('arm64-'):
+        return
+    view = json.loads(run(CLI, '--review', out, '--scope'))
+    assert view['signature'] == dict(status='verified', text=data['selection']['value'],
+                                     members=2, labels={'early': 3, 'optimized': 3})
+    assert data['signature_inventory_sha256'] == hashlib.sha256(snapshot).hexdigest()
+    wrong = json.loads(old)
+    wrong['selection']['value'] = 'Meter::weighted(unsigned int)'
+    summary.write_text(json.dumps(wrong))
+    run(CLI, '--review', out, code=2, error='library signature mismatch')
+    summary.write_bytes(old)
+    records.write_bytes(snapshot + b'\n')
+    run(CLI, '--review', out, code=2, error='inventory digest mismatch')
+    for stage in ('early', 'optimized'):
+        # A matching digest must not excuse a second match in a peer.
+        rows = json.loads(snapshot)
+        rows[0][stage].append([data['target'], data['selection']['value']])
+        records.write_text(json.dumps(rows))
+        changed = {**data, 'signature_inventory_sha256': hashlib.sha256(records.read_bytes()).hexdigest()}
+        summary.write_text(json.dumps(changed))
+        run(CLI, '--review', out, '--scope', code=2, error='library signature mismatch: ' + stage)
+    records.unlink()
+    summary.write_bytes(old)
+    run(CLI, '--review', out, code=2, error='expected regular file')
+    legacy = json.loads(old)
+    legacy['library_schema'] = 1
+    del legacy['signature_inventory_sha256']
+    summary.write_text(json.dumps(legacy))
+    assert json.loads(run(CLI, '--review', out))['signature']['status'] == 'unverified-legacy'
+    run(CLI, '--review', out, '--scope', code=2, error='legacy library lacks signature evidence')
+    records.write_bytes(snapshot)
+    summary.write_bytes(old)
+    review_library(out)
+    print('library signature: PASS sdk=' + data['sdk'] + ' stages=2 rejected=6 legacy=explicit')
+
+
 def exact_profiles(tmp):
     # Two translation units with active markers. The selector must be
     # independent of source order and of the other overload's local veto.
@@ -275,6 +315,10 @@ int main(void) {
             data = json.loads((out/'summary.json').read_text())
             assert data['target'] == raw and data['selected_unit_definitions'] == 4
             assert data['selection'] == dict(mode=mode, value=value, from_markers=True)
+            if mode == 'signature':
+                check_library_signature(out)
+            else:
+                assert data['library_schema'] == 1 and not (out/'Signatures.json').exists()
             assert [m['changed'] for m in data['members']] == [s == meter for s in sources]
             hashes.append({m['source']: (m['plain_sha256'], m['only_sha256']) for m in data['members']})
             assert 'profile=markers source=only' in (out/'Aurora.log').read_text()
