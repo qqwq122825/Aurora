@@ -1,4 +1,4 @@
-AURORA   /   Swift + LLVM 21   ·   0.29.0
+AURORA   /   Swift + LLVM 21   ·   0.30.0
 适用于 macOS 的源码预览，独立实现，不是 Hikari 的完整移植版。
 
 01  只处理一个函数（推荐）
@@ -14,7 +14,11 @@ Plain/ 和 Only/ 分别保存静态库、链接后的独立客户端和目标函
   ./Aurora.command --library macosx MeterBuild --single-marked Engine/Tests/LibraryPeer.c Engine/Tests/SingleMarked.cpp
 只链接 MeterBuild/Only/libAurora.a。Plain/ 为对照，summary.json 列出成员和 SHA-256。
 零个或多个目标都失败。检查范围限于显式列出的文件，不是整个 Xcode 工作区。
-详见 README.md 的「一组源文件合起来只允许一个目标」。
+若多个文件都已有标记，但只想选择一个目标，可用完整符号或签名：
+  ./Aurora.command --library macosx MeterOne --signature 'Meter::weighted(unsigned int, unsigned int)' --from-markers Engine/Tests/Pair.cpp Engine/Tests/SingleMarked.cpp
+  ./Aurora.command --library macosx ProductOne --only weighted --from-markers Engine/Tests/Products.c Engine/Tests/Pair.cpp
+这两种方式不与 --single-marked 混用。必须精确匹配且只有一个定义；无有效标记时不会改选其他函数。
+详见 README.md 的「一组源文件合起来只允许一个目标」和「多个文件都有标记，但只想选其中一个」。
 
 自己的 Swift 模块（也可按第 17 节直接使用可读签名）：先列出候选符号，选取单个完整 IR 名称，保留单引号：
   ./Engine/swift-module macosx AuroraScene Scan Sources/AuroraScene --explain

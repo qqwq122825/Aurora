@@ -90,7 +90,7 @@ int main(void) {
         ([target, other, duplicate], 1, 'duplicate external definition'),
         ([peer, target, alias], 2, 'duplicate input'),
         (['--objc-arc', target], 2, 'requires an Objective-C'),
-        (['--only', 'display', target], 2, 'unrecognized arguments'),
+        (['--only', 'display', target], 2, 'not allowed with argument'),
     ]
     for files, code, why in cases:
         run(CLI, '--library', 'macosx', failure, '--single-marked', *files, code=code, error=why)
@@ -172,9 +172,100 @@ def shared_methods(tmp):
     print('shared methods: PASS sdk=3 reference=ok clients=2 CRLF=ok ordinary=65536 rejected=13')
 
 
+def exact_profiles(tmp):
+    # Two translation units with active markers. The selector must be
+    # independent of source order and of the other overload's local veto.
+    meter, pair = TESTS/'SingleMarked.cpp', TESTS/'Pair.cpp'
+    products = TESTS/'Products.c'
+    raw = '_ZN5Meter8weightedEjj'
+    sig = 'Meter::weighted(unsigned int, unsigned int)'
+    flags = ['--hikari-methods', 'sub,split,fla,fw,nosub,nosplit']
+    legacy = TESTS/'LegacyMethods.m'
+    client = tmp/'exact.c'
+    client.write_text('''unsigned display(unsigned, unsigned), neighbor(unsigned, unsigned), pair_sum(unsigned, unsigned);
+int main(void) {
+    for (unsigned i = 0; i < 65536u; ++i) {
+        unsigned x = i * 65537u, y = i * 7919u;
+        if (display(x,y) != ((x*y)^37u) + (x+19u) || neighbor(x,y) != (x^y)+19u) return 1;
+        if (pair_sum(x,y) != (x^y)+19u) return 2;
+    }
+    return 0;
+}
+''')
+    for sdk in ('macosx', 'iphonesimulator', 'iphoneos'):
+        hashes = []
+        for mode, value, sources in [('signature', sig, [pair, meter]), ('only', raw, [meter, pair])]:
+            out = tmp/(sdk + '-' + mode)
+            run(CLI, '--library', sdk, out, '--from-markers', '--' + mode, value, *sources)
+            data = json.loads((out/'summary.json').read_text())
+            assert data['target'] == raw and data['selected_unit_definitions'] == 4
+            assert data['selection'] == dict(mode=mode, value=value, from_markers=True)
+            assert [m['changed'] for m in data['members']] == [s == meter for s in sources]
+            hashes.append({m['source']: (m['plain_sha256'], m['only_sha256']) for m in data['members']})
+            assert 'profile=markers source=only' in (out/'Aurora.log').read_text()
+            for kind in ('Plain', 'Only'):
+                lib = out/kind/'libAurora.a'
+                for member in data['members']:
+                    obj = run('xcrun', 'ar', 'p', lib, member['member'])
+                    assert hashlib.sha256(obj).hexdigest() == member[kind.lower()+'_sha256']
+                if sdk == 'macosx':
+                    exe = tmp/(mode + kind)
+                    run('xcrun', 'clang', '-target', data['triple'], client, lib, '-o', exe)
+                    run(exe)
+        assert hashes[0] == hashes[1]
+    # An ordinary declaration in a peer file does not count as a definition.
+    use = tmp/'use.c'
+    use.write_text('extern unsigned weighted(unsigned, unsigned);\n'
+                   'unsigned read_value(unsigned x) { return weighted(x,x); }\n')
+    for name, opts, sources, test_client, marker in [
+        ('weighted', [], [use, products, pair], 'ProductClient.c', 'subOps=mul+xor'),
+        ('+[LegacySensor level:]', flags, [pair, legacy], 'LegacyClient.c', 'wrap=0'),
+    ]:
+        out = tmp/test_client
+        run(CLI, '--library', 'macosx', out, '--only', name, '--from-markers', *opts, *sources)
+        data = json.loads((out/'summary.json').read_text())
+        assert data['target'] == name and [m['changed'] for m in data['members']] == [
+            i == 1 for i in range(len(sources))]
+        assert marker in (out/'Aurora.log').read_text()
+        for kind in ('Plain', 'Only'):
+            exe = out/kind/'Client'
+            run('xcrun', 'clang', '-target', data['triple'], TESTS/test_client,
+                out/kind/'libAurora.a', '-lobjc', '-lc++', '-o', exe)
+            assert b'mismatch=0' in run(exe)
+    duplicate = tmp/'duplicate.cpp'
+    duplicate.write_bytes(meter.read_bytes())
+    unmarked = tmp/'unmarked.c'
+    unmarked.write_text('unsigned weighted(unsigned x, unsigned y) { return x*y; }\n')
+    failure = tmp/'rejected exact'
+    checks = [
+        (['--signature', 'Meter::weighted', pair, meter], 'got 0'),
+        (['--signature', 'Meter::weighted(unsigned int)', meter], 'no active markers'),
+        (['--only', sig, meter], 'got 0'),
+        (['--only', 'display', meter], 'no active markers'),
+        (['--only', 'stable', products], 'no active markers'),
+        (['--only', 'weighted', products, unmarked], 'no active markers'),
+        (['--only', raw, duplicate, meter], 'got 2'),
+        (['--signature', sig, meter, duplicate], 'got 2'),
+        (['--only', '+[LegacySensor offset:]', *flags, legacy], 'without fw or wrap'),
+        (['--only', '+[LegacySensor original:]', *flags, legacy], 'no active markers'),
+    ]
+    for args, message in checks:
+        run(CLI, '--library', 'macosx', failure, '--from-markers', *args, code=1, error=message)
+        assert not failure.exists()
+    for options in (['--only', raw], ['--signature', sig], ['--single-marked', '--from-markers'],
+                    ['--only', raw, '--from-markers', '--only', raw],
+                    ['--signature', sig, '--from-markers', '--only', raw],
+                    ['--only', raw, '--from-markers', '--from-markers']):
+        run(CLI, '--library', 'macosx', failure, *options, meter, code=2, error='usage:')
+        assert not failure.exists()
+    assert not list(tmp.glob('.aurora-library.*'))
+    print('exact library: PASS sdk=3 raw=signature order=ok clients=8 C=ok ObjC=ok rejected=16')
+
+
 if __name__ == '__main__':
     if not __debug__:
         raise SystemExit('run tests without -O')
     with tempfile.TemporaryDirectory(prefix='Aurora library ') as tmp:
         test(Path(tmp))
         shared_methods(Path(tmp))
+        exact_profiles(Path(tmp))

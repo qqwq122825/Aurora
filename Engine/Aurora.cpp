@@ -1,4 +1,4 @@
-// Aurora 0.29.0: bounded numeric pipelines and local integer arithmetic edits.
+// Aurora 0.30.0: bounded numeric pipelines and local integer arithmetic edits.
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
@@ -664,8 +664,10 @@ std::string displaySignature(StringRef Name) {
   return Text;
 }
 
-Function *lookupSignature(Module &M, StringRef Text) {
-  Function *Found = nullptr;
+// A peer translation unit need not contain the requested signature.
+// Keep "not present here" distinct from an ambiguous match.
+bool findSignature(Module &M, StringRef Text, Function *&Found) {
+  Found = nullptr;
   // Count *all* definitions, even those ineligible for the requested
   // passes. A veto or a pass change must never disambiguate an overload.
   if (!Text.empty())
@@ -674,10 +676,17 @@ Function *lookupSignature(Module &M, StringRef Text) {
         continue;
       if (Found) {
         M.getContext().emitError("ambiguous signature; use --only with an IR symbol");
-        return nullptr;
+        return false;
       }
       Found = &F;
     }
+  return true;
+}
+
+Function *lookupSignature(Module &M, StringRef Text) {
+  Function *Found = nullptr;
+  if (!findSignature(M, Text, Found))
+    return nullptr;
   if (!Found)
     M.getContext().emitError("no exact signature; copy signature= from --explain");
   return Found;
@@ -1204,31 +1213,59 @@ bool hasExplicitTarget() {
 bool singleMarked(Module &M, SourceMap &Flags, SmallVectorImpl<Plan> &Work,
                   Function *&Chosen, bool Inventory) {
   Chosen = nullptr;
+  const bool Explicit = hasExplicitTarget();
+  const bool FromMarkers = std::getenv("AURORA_FROM_MARKERS") != nullptr;
+  const bool Exact = Inventory && Explicit && FromMarkers;
   auto fail = [&](StringRef Why) {
-    M.getContext().emitError(Twine("Aurora --single-marked: ") + Why);
+    M.getContext().emitError(Twine(Exact ? "Aurora --library: " : "Aurora --single-marked: ") + Why);
     return false;
   };
-  if (hasExplicitTarget() || std::getenv("AURORA_FROM_MARKERS") ||
+  if ((!Exact && (Explicit || FromMarkers)) ||
       std::getenv("AURORA_RULES_FILE") || std::getenv("AURORA_CALLER") ||
       std::getenv("AURORA_SYMBOLS") || std::getenv("AURORA_ANNOTATIONS") ||
       std::getenv("AURORA_PASSES") || std::getenv("AURORA_SUB_OPS") ||
       std::getenv("AURORA_SPLIT_NUM") || std::getenv("AURORA_FW_TIMES") ||
       std::getenv("AURORA_FW_PROB"))
     return fail("cannot combine with other selectors or step overrides");
-  auto Mode = Inventory ? AnnotationMode::Inventory : AnnotationMode::Automatic;
-  if (!readAnnotations(M, Flags, Mode))
-    return false;
-  for (auto &Entry : Flags) {
-    const auto &S = Entry.second;
-    if (!(S.Enable & ~S.Disable))
-      continue;
-    if (Chosen)
-      return fail("multiple active definitions; use --only or --signature");
-    Chosen = Entry.first;
+  if (Exact) {
+    // Count a matching definition before looking at its profile. A vetoed,
+    // unmarked or disappearing duplicate cannot silently break a tie.
+    const char *Raw = std::getenv("AURORA_ONLY");
+    if (const char *Sig = std::getenv("AURORA_SIGNATURE")) {
+      if (Raw || !*Sig)
+        return fail("expected one exact signature or symbol");
+      if (!findSignature(M, Sig, Chosen))
+        return false;
+    } else {
+      if (!Raw || !*Raw)
+        return fail("empty symbol");
+      Chosen = lookupTarget(M, Raw);
+      if (!Chosen && isMethodLabel(Raw) && M.getFunction(Raw))
+        return fail("ambiguous method label");
+    }
+    if (!Chosen || Chosen->isDeclaration()) {
+      Chosen = nullptr;
+      return true;
+    }
+    Flags.try_emplace(Chosen);
+    if (!readAnnotations(M, Flags, AnnotationMode::Selected))
+      return false;
+  } else {
+    auto Mode = Inventory ? AnnotationMode::Inventory : AnnotationMode::Automatic;
+    if (!readAnnotations(M, Flags, Mode))
+      return false;
+    for (auto &Entry : Flags) {
+      const auto &S = Entry.second;
+      if (!(S.Enable & ~S.Disable))
+        continue;
+      if (Chosen)
+        return fail("multiple active definitions; use --only or --signature");
+      Chosen = Entry.first;
+    }
+    if (!Chosen && !Inventory)
+      return fail("no active definition");
   }
-  if (!Chosen && !Inventory)
-    return fail("no active definition");
-  if (!planAnnotations(M, Flags, Work, Inventory))
+  if (!planAnnotations(M, Flags, Work, Inventory && !Chosen))
     return false;
   if (!Chosen)
     return Work.empty();
@@ -1477,7 +1514,8 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
     const char *Boundary = FromClang ? std::getenv("AURORA_KEEP_BOUNDARY") : nullptr;
     if (Single && FromClang) {
       if (!State || !State->matches(Only, Flags[Only])) {
-        M.getContext().emitError("Aurora --single-marked: definition or profile changed during optimization");
+        M.getContext().emitError(Inventory ? "Aurora --library: definition or profile changed during optimization"
+                                           : "Aurora --single-marked: definition or profile changed during optimization");
         return PreservedAnalyses::all();
       }
       if (Inventory || StringRef(Single) == "baseline") {
@@ -1742,7 +1780,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
 };
 } // namespace
 extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
-  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.29.0", [](PassBuilder &P) {
+  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.30.0", [](PassBuilder &P) {
             // Do not change an ordinary compilation just because the plugin
             // was loaded. The driver opts in only for this compiler process.
             if (const auto *A = std::getenv("AURORA_CLANG_ANNOTATIONS");

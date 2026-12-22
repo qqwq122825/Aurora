@@ -39,11 +39,12 @@ def run(*cmd, settings=None):
     return p.stdout, diagnostics
 
 
-def scan(src, ir, flags, plugin, arc, legacy):
+def scan(src, ir, flags, plugin, args):
+    legacy = args.hikari_methods
     cxx = src.suffix in CXX
     driver = BIN / ('clang++' if cxx else 'clang')
     options = ['-std=c++17' if cxx else '-std=c17', '-I', HERE]
-    if arc and src.suffix in OBJC:
+    if args.objc_arc and src.suffix in OBJC:
         options.append('-fobjc-arc')
     counts = {}
     if legacy and src.suffix in OBJC:
@@ -57,9 +58,12 @@ def scan(src, ir, flags, plugin, arc, legacy):
               all(type(n) is int and n > 0 for n in counts.values()),
               'invalid method inventory: ' + str(src))
         options.extend(['-ivfsoverlay', overlay/'methods.json'])
+    settings = {'AURORA_CLANG_ANNOTATIONS': '1', 'AURORA_SINGLE_MARKED': 'inventory'}
+    if args.from_markers:
+        settings['AURORA_FROM_MARKERS'] = '1'
+        settings['AURORA_ONLY' if args.only else 'AURORA_SIGNATURE'] = args.selector
     _, diag = run(driver, *flags, *options, '-fpass-plugin=' + str(plugin),
-                  '-S', '-emit-llvm', src, '-o', ir,
-                  settings={'AURORA_CLANG_ANNOTATIONS': '1', 'AURORA_SINGLE_MARKED': 'inventory'})
+                  '-S', '-emit-llvm', src, '-o', ir, settings=settings)
     # The plugin checks identity before and after optimization. Empty and
     # failed inventories are different; a stale plugin is not an empty unit.
     records = re.findall(r'^Aurora inventory (.*)$', diag, re.M)
@@ -72,6 +76,8 @@ def scan(src, ir, flags, plugin, arc, legacy):
     if name.startswith(('\x01+[', '\x01-[')):
         name = name[1:]
     check(name and name.isprintable(), 'unsupported symbol spelling')
+    if args.only:
+        check(name == args.selector, 'inventory returned a different symbol')
     return name, counts
 
 
@@ -89,7 +95,7 @@ def build(args, tmp, dest):
     totals = Counter()
     for i, src in enumerate(args.sources):
         ir = tmp / f'unit{i:04}.ll'
-        name, counts = scan(src, ir, flags, plugin, args.objc_arc, args.hikari_methods)
+        name, counts = scan(src, ir, flags, plugin, args)
         per_file.append(counts)
         totals.update(counts)
         inputs.append(ir)
@@ -98,7 +104,9 @@ def build(args, tmp, dest):
     if args.hikari_methods:
         missing = sorted(set(args.hikari_methods.split(',')) - set(totals))
         check(not missing, 'no matching method call across sources for ' + ', '.join(missing))
-    check(len(targets) == 1, f'expected one active definition across all sources, got {len(targets)}')
+    criterion = 'matching' if args.from_markers else 'active'
+    check(len(targets) == 1,
+          f'expected one {criterion} definition across all sources, got {len(targets)}')
     chosen, name = targets[0]
 
     # Do not reopen a source, header or generated include after the inventory.
@@ -108,7 +116,12 @@ def build(args, tmp, dest):
     only.mkdir()
     original, result = plain/'Selected.ll', only/'Selected.ll'
     run(BIN/'opt', '-S', '-passes=verify', inputs[chosen], '-o', original)
-    log = run(HERE/'aurora', inputs[chosen], result, '--single-marked',
+    # Re-resolve the original selector in opt, not just the inventory's
+    # candidate name. The IR diff below independently checks that name.
+    selection = ['--single-marked']
+    if args.from_markers:
+        selection = ['--from-markers', '--only' if args.only else '--signature', args.selector]
+    log = run(HERE/'aurora', inputs[chosen], result, *selection,
               settings={'AURORA_PLUGIN': str(plugin)})[0].decode()
     (dest/'Aurora.log').write_text(log)
     before, after = definitions(original), definitions(result)
@@ -169,6 +182,9 @@ def build(args, tmp, dest):
     report = dict(sdk=args.sdk, triple=TARGETS[args.sdk], objc_arc=args.objc_arc,
                   target=name, selected=members[chosen]['member'], members=members,
                   selected_unit_definitions=len(before), archive_sha256=archives)
+    if args.from_markers:
+        report['selection'] = dict(mode='only' if args.only else 'signature',
+                                   value=args.selector, from_markers=True)
     if args.hikari_methods:
         report['hikari_methods'] = dict(sorted(totals.items()))
     (dest/'summary.json').write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n')
@@ -179,12 +195,25 @@ def main():
     p = argparse.ArgumentParser(prog='Aurora.command --library', allow_abbrev=False)
     p.add_argument('sdk', choices=TARGETS)
     p.add_argument('output', type=Path)
-    p.add_argument('--single-marked', required=True, action='store_true')
+    selection = p.add_mutually_exclusive_group(required=True)
+    selection.add_argument('--single-marked', action='count')
+    selection.add_argument('--only', action='append', metavar='SYMBOL')
+    selection.add_argument('--signature', action='append', metavar='TEXT')
+    p.add_argument('--from-markers', action='count',
+                   help='read only the exact target’s active source profile')
     p.add_argument('--objc-arc', action='store_true')
     p.add_argument('--hikari-methods', action='append', metavar='STEPS',
                    help='one shared list of explicitly reserved Objective-C markers')
     p.add_argument('sources', nargs='+', type=Path)
     args = p.parse_args()
+    if args.single_marked:
+        if args.single_marked != 1 or args.from_markers:
+            p.error('--single-marked is exclusive and already reads source markers')
+    else:
+        values = args.only or args.signature
+        if args.from_markers != 1 or len(values) != 1 or not values[0] or not values[0].isprintable():
+            p.error('use one exact --only or --signature with --from-markers')
+        args.selector = values[0]
     if any(not src.is_file() or src.suffix not in CXX | OBJC | {'.c'} for src in args.sources):
         p.error('expected C, C++, Objective-C or Objective-C++ source files')
     if args.objc_arc and not any(src.suffix in OBJC for src in args.sources):

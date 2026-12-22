@@ -1,4 +1,4 @@
-# Aurora 0.29.0
+# Aurora 0.30.0
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -144,7 +144,38 @@ python3 Engine/verify-library.py
 
 - 产物是 `Plain/libAurora.a` 和 `Only/libAurora.a`，应用只链接其中一份。两份库来自同一次前端编译；先逐文件检查优化前后标记，汇总后再处理唯一目标。没有目标、多个目标、设置无效、外部定义重名（含弱定义）或目标对象字节没变时都不发布。需要使用一个未占用的输出目录。
 - 两份 `Selected.ll` 用于对照选中文件，要求定义集合一致、只有目标函数的 IR 函数体变化。其余文件各编译一次并复用对象，归档后逐项读回比对。成员按输入顺序编号，允许不同目录下的同名文件。`summary.json` 包含路径、成员名、对象与静态库 SHA-256。它不是 `--review` 的输入；同一对象内其他函数的机器码和链接后的布局仍需另做 `--audit`。对象不同也不代表代码明显更难读。
-- 使用 LLVM 21、`-O2`、C17/C++17，支持 `macosx`、`iphonesimulator` 和 `iphoneos`。`--objc-arc` 只对 `.m`、`.mm` 生效。默认不转换外部函数调用；旧式标记需要显式声明清单。暂不读取工程设置，不支持 LTO、Swift、手动指定变换或其他选择器。不会自动执行客户端。
+- 使用 LLVM 21、`-O2`、C17/C++17，支持 `macosx`、`iphonesimulator` 和 `iphoneos`。`--objc-arc` 只对 `.m`、`.mm` 生效。默认不转换外部函数调用；旧式标记需要显式声明清单。暂不读取工程设置，不支持 LTO、Swift 或手动指定变换。不会自动执行客户端。
+
+### 多个文件都有标记，但只想选其中一个
+
+在 `--library` 命令里用 **`--only` 或 `--signature` 配合 `--from-markers`**，代替 `--single-marked`。这样其他函数可以保留有效标记，构建只读取选中定义的设置。比如下面两个 C++ 文件都有有效标记：
+
+```sh
+./Aurora.command --library macosx MeterOne \
+  --signature 'Meter::weighted(unsigned int, unsigned int)' --from-markers \
+  Engine/Tests/Pair.cpp Engine/Tests/SingleMarked.cpp
+
+./Aurora.command --library macosx MeterRaw \
+  --only _ZN5Meter8weightedEjj --from-markers \
+  Engine/Tests/SingleMarked.cpp Engine/Tests/Pair.cpp
+```
+
+这两次选择同一个二元重载。输入顺序不同，归档成员编号可以不同，按 `source` 对应的对象摘要应相同。查看 `summary.json` 的 `selection`（输入方式和原文）、`target`（实际符号）、`selected`（归档成员）和各成员的 `changed`。生产应用只链接一份 `Only/libAurora.a`。
+
+也可以用 C 函数名或完整 Objective-C 方法名。保留函数本地参数和否定标记，不向整个库强制应用步骤：
+
+```sh
+./Aurora.command --library macosx ProductOne \
+  --only weighted --from-markers Engine/Tests/Products.c Engine/Tests/Pair.cpp
+
+./Aurora.command --library macosx MethodOne --objc-arc \
+  --only '+[ActiveMeter value:]' --from-markers --hikari-methods sub,nosub \
+  Engine/Tests/MeterFixed.mm Engine/Tests/SingleMarked.cpp Engine/Tests/MeterActive.m
+```
+
+- 按编译器发出的定义匹配，不计入只声明、不定义的文件。优化前后分别检查身份和标记；匹配不到、同名定义不唯一、匹配项未标记或已禁用都不发布。不会改选其他函数。可用 `Engine/clang-module macosx Scan 文件名 --explain` 查询 C++ 的完整 `signature=`。
+- `--only` 不会自动改为签名匹配。旧式方法仍需显式列出保留名称，实例方法可写成 `--only='-[Class method:]'`。不接受手动覆盖变换、包装函数或同时指定两个选择器。
+- 如果希望任何人再增加一个有效目标就让构建失败，请继续用 `--single-marked`。两种模式都要求最终只有一个目标对象改变；只改了 IR 而对象字节相同时也不发布。
 
 ### 多个文件共用一份 Hikari 旧式标记清单
 
