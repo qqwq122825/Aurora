@@ -257,7 +257,7 @@ def build_ir(args, build, sdk, run):
         selection = ('--single-marked',)
     elif args.from_markers:
         selection = ('--from-markers', *selection)
-    if args.single_marked or args.signature or args.keep_boundary:
+    if not args.swift or args.signature:
         # Use one build of the pass for transformation and independent
         # --explain verification on the identical, unmodified input IR.
         plugin = build.parent/'Audit.bundle'
@@ -268,19 +268,17 @@ def build_ir(args, build, sdk, run):
                   *selection, settings=env)
     else:
         build.mkdir()
-        front = {}
-        flags = []
-        if args.single_marked or args.signature or args.keep_boundary:
-            flags.append('-fpass-plugin=' + str(plugin))
-            front['AURORA_CLANG_ANNOTATIONS'] = '1'
-            if args.single_marked:
-                front['AURORA_SINGLE_MARKED'] = 'baseline'
-            else:
-                front['AURORA_SIGNATURE' if args.signature else 'AURORA_ONLY'] = selection[-1]
-            if args.signature:
-                front['AURORA_SIGNATURE_BASELINE'] = '1'
-            if args.keep_boundary:
-                front['AURORA_KEEP_BOUNDARY'] = 'baseline'
+        front = {'AURORA_CLANG_ANNOTATIONS': '1'}
+        flags = ['-fpass-plugin=' + str(plugin)]
+        if args.single_marked:
+            front['AURORA_SINGLE_MARKED'] = 'baseline'
+        else:
+            front['AURORA_SIGNATURE' if args.signature else 'AURORA_ONLY'] = selection[-1]
+            front['AURORA_EXACT_BASELINE'] = '1'
+            if args.from_markers:
+                front['AURORA_FROM_MARKERS'] = '1'
+        if args.keep_boundary:
+            front['AURORA_KEEP_BOUNDARY'] = 'baseline'
         compile_clang_ir(args, build, sdk, run, flags, front)
         log = run(HERE/'aurora', build/'Scene.ll', build/'Result.ll',
                   *selection, settings=env)
@@ -297,7 +295,7 @@ def build_ir(args, build, sdk, run):
     if args.single_marked:
         require(' selection=single-marked profile=markers source=only' in log,
                 'missing single-marked confirmation')
-    if args.single_marked or args.signature or args.keep_boundary:
+    if not args.swift or args.signature:
         plugin.unlink()
     require(log.count('source=only') == 1 and 'wrap=0' in log, 'unexpected selectors')
     run(TOOLS/'opt', '-S', '-passes=verify', build/'Scene.ll', '-o', build/'Normal.ll')
@@ -351,23 +349,20 @@ def audit(args, out):
                 print(proc.stdout.decode(errors='replace'), file=log)
             print('stderr:', proc.stderr.decode(errors='replace'), file=log)
         require(not proc.returncode, proc.stderr.decode(errors='replace') or 'failed: ' + str(cmd[0]))
-        if settings.get('AURORA_SIGNATURE_BASELINE'):
-            targets = re.findall(rb'^Aurora signature target-hex=([0-9A-Fa-f]+)$',
-                                 proc.stderr, re.M)
-            require(len(targets) == 1, 'missing unique signature confirmation')
-            args.only = bytes.fromhex(targets[0].decode('ascii')).decode()
-        if settings.get('AURORA_SINGLE_MARKED') == 'baseline':
-            # Only accept the plugin's verified identity, never infer a winner
-            # from changed bodies or the last line of a compiler diagnostic.
-            matches = re.findall(rb'^Aurora single-marked target-hex=([0-9A-Fa-f]+)$',
+        single = settings.get('AURORA_SINGLE_MARKED') == 'baseline'
+        if single or settings.get('AURORA_EXACT_BASELINE'):
+            label = b'single-marked' if single else (b'signature' if args.signature else b'exact')
+            matches = re.findall(rb'^Aurora ' + label + rb' target-hex=([0-9A-Fa-f]+)$',
                                  proc.stderr, re.M)
             require(len(matches) == 1 and len(matches[0]) % 2 == 0, 'missing unique target')
             raw = bytes.fromhex(matches[0].decode('ascii'))
             if raw.startswith((b'\x01+[', b'\x01-[')):
                 raw = raw[1:]
-            require(raw and raw.isascii() and raw.decode('ascii').isprintable(),
+            require(raw and raw.decode().isprintable() and (not single or raw.isascii()),
                     'unsupported target spelling for archive comparison')
-            args.only = raw.decode('ascii')
+            name = raw.decode()
+            require(args.only is None or args.only == name, 'wrong exact target')
+            args.only = name
             if args.hikari_methods:
                 require(args.only.startswith(('+[', '-[')) and args.only.endswith(']'),
                         'expected a single marked Objective-C method')
@@ -458,7 +453,7 @@ def render(out, report):
     plain, only = report['builds'].values()
     comparison = report['comparison']
     heading = '相同' if comparison['archive']['target_equal'] else '不同'
-    md = ['# Aurora 0.34.0 · 单函数静态对照', '',
+    md = ['# Aurora 0.35.0 · 单函数静态对照', '',
           f'**静态库中目标符号的指令字节{heading}。** 统一使用同一份优化后的 IR 和同一后端。',
           f'共 {report["defined"]} 个原始函数定义，只有指定函数的 IR 发生变化，未增删函数。', '',
           '~~~text', *([report['signature']] if report['signature'] else []), report['symbol'], report['stats'].strip(), '~~~', '',

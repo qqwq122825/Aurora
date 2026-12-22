@@ -225,3 +225,31 @@ reject 'usage:' Tests/Partition.c --objc-arc
 reject 'usage:' Tests/ArcMeter.m --objc-arc --objc-arc
 reject 'ArcMeter requires Objective-C ARC' Tests/ArcMeter.m --hikari-methods sub,nosplit --plain
 echo 'arc: PASS languages=2 reference=ok plain=ok single=ok rejected=3'
+
+# The intrinsic in the unreachable branch exists in the frontend IR but
+# disappears under -O2. That must not turn an excluded method into a target.
+echo 'sub +[Guarded count:]' > "$tmp/veto.rules"
+for ext in m mm; do
+    src="$tmp/Guarded.$ext"
+    cp Tests/Veto.m "$src"
+    ./clang-module macosx "$tmp/early-$ext" "$src" --before-inline >/dev/null
+    ./clang-module macosx "$tmp/late-$ext" "$src" --explain >/dev/null
+    grep -q 'aurora:nosub' "$tmp/early-$ext/Module.ll"
+    if grep -q 'aurora:nosub' "$tmp/late-$ext/Module.ll"; then exit 1; fi
+    why='negative annotation changed during optimization'
+    reject "$why" "$src" --only '+[Guarded count:]'
+    reject "$why" "$src" --only '+[Guarded count:]' --from-markers
+    reject "$why" "$src" --rules "$tmp/veto.rules"
+    reject "$why" "$src"
+    ./clang-module macosx "$tmp/other-$ext" "$src" --only '+[Guarded other:]' \
+        --from-markers --ir > "$tmp/ok-$ext"
+    grep -q 'Guarded other:.*vetoChecked=1 .*source=only' "$tmp/ok-$ext"
+    cmp "$src" Tests/Veto.m
+done
+if ../Aurora.command --audit "$tmp/no" --source Tests/Veto.m --only '+[Guarded count:]' \
+    --from-markers >"$tmp/out" 2>"$tmp/err"; then exit 1; fi
+grep -Fq "$why" "$tmp/err"
+test ! -e "$tmp/no"
+xcrun --sdk macosx clang -O2 Tests/VetoClient.c "$tmp/other-m/Module.o" -lobjc -o "$tmp/veto-client"
+"$tmp/veto-client" | grep -x 'veto inputs=65536 mismatch=0'
+echo 'veto: PASS languages=2 rejected=9 neighbor=ok noPartialOutput=ok'

@@ -10,7 +10,7 @@ usage() {
 [[ $# -ge 3 ]] || usage
 sdk=$1; out=$2; src=$3; shift 3
 ir=no; selection=annotation; arch=; minOS=; legacy=; arc=no
-unset AURORA_SIGNATURE_BASELINE AURORA_KEEP_BOUNDARY AURORA_SIGNATURE AURORA_CALLER AURORA_ONLY AURORA_SYMBOLS AURORA_RULES_FILE
+unset AURORA_EXACT_BASELINE AURORA_SIGNATURE_BASELINE AURORA_KEEP_BOUNDARY AURORA_SIGNATURE AURORA_CALLER AURORA_ONLY AURORA_SYMBOLS AURORA_RULES_FILE
 source "$root/hikari-options.sh"
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -141,12 +141,19 @@ if ! AURORA_CLANG_ANNOTATIONS=1 "$compiler" "${flags[@]}" "$dialect" -I "$root" 
     exit 1
 fi
 verify_marker_profile "$work/Aurora.log"
+# Never publish output from a cached plugin that did not check source exclusions.
+awk -v selector="$selection" '/^Aurora .* source=/ {
+    if ($0 !~ / seed=[0-9]+ vetoChecked=1 /) exit 1
+    seen++
+} END { if (!seen || (selector == "only" && seen != 1)) exit 1 }' "$work/Aurora.log" || {
+        echo 'Missing pre-optimization veto check. Rebuild the Aurora plugin.' >&2
+        exit 1
+    }
 if [[ -n ${AURORA_SIGNATURE:-} ]]; then
-    [[ $(grep -c '^Aurora .* source=' "$work/Aurora.log") == 1 ]] &&
-        grep -Eq '^Aurora .* signatureChecked=1( profile=markers)? source=only$' "$work/Aurora.log" || {
-            echo 'Missing pre-optimization signature check. Rebuild the Aurora plugin.' >&2
-            exit 1
-        }
+    grep -Eq '^Aurora .* signatureChecked=1( profile=markers)? source=only$' "$work/Aurora.log" || {
+        echo 'Missing pre-optimization signature check. Rebuild the Aurora plugin.' >&2
+        exit 1
+    }
 fi
 if [[ -n ${AURORA_KEEP_BOUNDARY:-} ]]; then
     grep -q '^Aurora boundary .* directCalls=[1-9]' "$work/Aurora.log" || {

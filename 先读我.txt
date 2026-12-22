@@ -1,7 +1,9 @@
-AURORA   /   Swift + LLVM 21   ·   0.34.0
+AURORA   /   Swift + LLVM 21   ·   0.35.0
 适用于 macOS 的源码预览，独立实现，不是 Hikari 的完整移植版。
 
 01  只处理一个函数（推荐）
+请将方法禁用标记放在顶层。Clang 生成 IR 后，如果优化器删除了所选函数的禁用项，构建会停止。
+可运行 ./Aurora.command --hikari-methods 检查。已有 AURORA_PLUGIN 缓存需重新编译。
 示例默认只处理 PreviewCurve.level(_:)。无需修改系统编译器或者全局开启。
 双击「单函数对照.command」生成 SingleFunctionAudit，打开 REPORT.md。
 已生成报告可用 ./Aurora.command --review 报告目录 只读复核。source-swap 仅表示源寄存器互换，不代表更难阅读。

@@ -37,7 +37,7 @@ for sdk in macosx iphonesimulator iphoneos; do
 <key>CFBundleIdentifier</key><string>local.aurora.${name//_/-}</string>
 <key>CFBundleName</key><string>$name</string>
 <key>CFBundlePackageType</key><string>FMWK</string>
-<key>CFBundleShortVersionString</key><string>0.34.0</string>
+<key>CFBundleShortVersionString</key><string>0.35.0</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>CFBundleSupportedPlatforms</key><array><string>$platform</string></array>
 <key>MinimumOSVersion</key><string>$min</string>

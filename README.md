@@ -1,4 +1,4 @@
-# Aurora 0.34.0
+# Aurora 0.35.0
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -431,6 +431,10 @@ fw,fw_times=1 neighbor
 第一条只选择 `+[Sensor offset:]`。第二条读取[示例规则](Engine/Tests/Sensor.rules)，只选择 `+[Sensor level:]`。两种方式互斥。普通 C++ 函数也可用 `--signature`。
 
 源码中的否定标记对 `--only`、符号列表和 `--rules` 同样生效。例如 `nofla` 也会禁止 `ssa`，而 `nosub` 不影响其他步骤。如果任一显式规则冲突，整次构建失败，不输出部分结果。
+
+**优化前后的禁用检查（0.35.0）**：标记是编译指令，不是运行时开关。Clang 在优化前记录禁用项，避免删除分支后误选原本排除的函数。用 `--only` 或 `--signature` 时，所选定义的身份和禁用项必须保持一致；同时指定 `--from-markers` 时还核对完整标记配置。规则、调用者和自动选择若丢失了待处理定义的禁用项，也会停止，不输出部分结果。未选中函数的禁用项不会转给其他函数。
+
+请把标记写在方法体顶层。可运行 `./Aurora.command --hikari-methods` 检查[有意构造的反例](Engine/Tests/Veto.m)。该样例使用兼容宏；旧式外部声明仍仅接受方法体顶层的独立调用。成功的 Clang 直接编译日志含 `vetoChecked=1`；缓存插件需要重新编译。C 系列源码的 `--audit` 同样核对优化前后的目标。Swift、现成 IR 以及在前端发出 IR 之前就被删除的语句不在此检查范围内。
 
 支持范围、逐函数规则、Objective-C 标记和 XCFramework 导出见[先读我](先读我.txt)。
 

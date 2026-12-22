@@ -1,4 +1,4 @@
-// Aurora 0.34.0: bounded numeric pipelines and local integer arithmetic edits.
+// Aurora 0.35.0: bounded numeric pipelines and local integer arithmetic edits.
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
@@ -1337,7 +1337,7 @@ bool singleMarked(Module &M, SourceMap &Flags, SmallVectorImpl<Plan> &Work,
 // WeakVH becomes null on deletion instead of following a replacement.
 // Keep only scalar settings and the original identity, never marker pointers.
 // This guard does not inject attributes or change inlining policy.
-enum class SelectionKind { Marked, Inventory, Signature };
+enum class SelectionKind { Marked, Inventory, Exact, Batch };
 
 struct SelectionIdentity {
   explicit SelectionIdentity(SelectionKind Kind) : Kind(Kind) {}
@@ -1349,6 +1349,32 @@ struct SelectionIdentity {
   std::string Name;
   unsigned Enable = 0, Disable = 0, SubFilter = 0;
   std::optional<unsigned> SplitCount;
+
+  // Rules and automatic selection can name multiple definitions. Snapshot
+  // exclusions only; this scan must not consume markers or select functions.
+  struct Veto {
+    WeakVH Original;
+    std::string Name;
+    unsigned Disable;
+  };
+  SmallVector<Veto, 4> Vetoes;
+
+  bool checkVetoes(Module &M, ArrayRef<Plan> Work, const SourceMap &Flags) const {
+    DenseMap<Function *, unsigned> Required;
+    for (const auto &V : Vetoes) {
+      if (auto *F = dyn_cast_or_null<Function>(static_cast<Value *>(V.Original)))
+        Required[F] |= V.Disable;
+      if (auto *F = M.getFunction(V.Name))
+        Required[F] |= V.Disable;
+    }
+    for (const Plan &P : Work)
+      if (Required.lookup(P.Fn) & ~Flags.find(P.Fn)->second.Disable) {
+        M.getContext().emitError(Twine("Aurora: negative annotation changed during optimization: ") +
+                                 P.Fn->getName());
+        return false;
+      }
+    return true;
+  }
 
   bool matches(Function *F, const SourceFlags &S) const {
     return Original == F && Name == F->getName() && Enable == S.Enable &&
@@ -1370,33 +1396,48 @@ struct CheckSelectionPass : PassInfoMixin<CheckSelectionPass> {
       M.getContext().emitError(Twine("Aurora --keep-boundary: ") + Why);
       return PreservedAnalyses::all();
     };
+    const bool Batch = State->Kind == SelectionKind::Batch;
+    if (Batch) {
+      State->Failed = true;
+      State->Vetoes.clear();
+      SourceMap Snapshot;
+      if (!readAnnotations(M, Snapshot, AnnotationMode::Query))
+        return PreservedAnalyses::all();
+      for (const auto &E : Snapshot)
+        if (E.second.Disable)
+          State->Vetoes.push_back({E.first, E.first->getName().str(), E.second.Disable});
+      State->Failed = false;
+      if (!std::getenv("AURORA_KEEP_BOUNDARY"))
+        return PreservedAnalyses::all();
+    }
     if (std::getenv("AURORA_RULES_FILE") || std::getenv("AURORA_CALLER") ||
         std::getenv("AURORA_SYMBOLS"))
       return reject("expected one target or one active annotation");
     Function *Chosen = nullptr;
-    if (State && State->Kind == SelectionKind::Signature) {
-      // Two distinct ABI names may demangle to the same signature. Never
-      // let inlining or dead-code removal break the tie for the user.
-      State->Failed = true;
-      Chosen = explicitTarget(M);
-      if (!Chosen)
-        return PreservedAnalyses::all();
-      State->Original = Chosen;
-      State->Name = Chosen->getName().str();
-      State->Failed = false;
-      if (!std::getenv("AURORA_KEEP_BOUNDARY"))
-        return PreservedAnalyses::all();
-    } else if (State) {
+    if (!Batch) {
       State->Failed = true;
       SourceMap Flags;
-      SmallVector<Plan> Work;
-      if (!singleMarked(M, Flags, Work, Chosen,
-                        State->Kind == SelectionKind::Inventory))
-        return PreservedAnalyses::all();
-      State->Peer = !Chosen;
-      if (State->Peer) {
-        State->Failed = false;
-        return PreservedAnalyses::all();
+      if (State->Kind == SelectionKind::Exact) {
+        // Inlining must not resolve an ambiguous signature. Likewise, a
+        // deleted block must not silently revoke a source-level exclusion.
+        Chosen = explicitTarget(M);
+        if (!Chosen)
+          return PreservedAnalyses::all();
+        Flags.try_emplace(Chosen);
+        auto Mode = std::getenv("AURORA_FROM_MARKERS") ? AnnotationMode::Selected
+                                                       : AnnotationMode::Explicit;
+        if (!readAnnotations(M, Flags, Mode))
+          return PreservedAnalyses::all();
+      } else {
+        SmallVector<Plan> Work;
+        if (!singleMarked(M, Flags, Work, Chosen,
+                          State->Kind == SelectionKind::Inventory))
+          return PreservedAnalyses::all();
+        State->Peer = !Chosen;
+        if (State->Peer) {
+          State->Failed = false;
+          return PreservedAnalyses::all();
+        }
       }
       const auto &S = Flags[Chosen];
       State->Original = Chosen;
@@ -1408,10 +1449,6 @@ struct CheckSelectionPass : PassInfoMixin<CheckSelectionPass> {
       State->Profile = S.Profile;
       State->Failed = false;
       if (!std::getenv("AURORA_KEEP_BOUNDARY"))
-        return PreservedAnalyses::all();
-    } else if (hasExplicitTarget()) {
-      Chosen = explicitTarget(M);
-      if (!Chosen)
         return PreservedAnalyses::all();
     } else {
       SourceMap Flags;
@@ -1589,19 +1626,37 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
         return PreservedAnalyses::all();
     }
     const char *Boundary = FromClang ? std::getenv("AURORA_KEEP_BOUNDARY") : nullptr;
-    const bool CheckedSignature =
-        FromClang && !Single && std::getenv("AURORA_SIGNATURE");
-    if (CheckedSignature) {
-      if (!State || State->Kind != SelectionKind::Signature || !Only ||
+    const bool CheckedExact = FromClang && !Single && Only;
+    const bool CheckedSignature = CheckedExact && std::getenv("AURORA_SIGNATURE");
+    const bool FromMarkers = Single || std::getenv("AURORA_FROM_MARKERS") != nullptr;
+    if (CheckedExact) {
+      if (!State || State->Kind != SelectionKind::Exact ||
           State->Original != Only || State->Name != Only->getName()) {
-        M.getContext().emitError("Aurora: signature definition changed during optimization");
+        M.getContext().emitError("Aurora: selected definition changed during optimization");
         return PreservedAnalyses::all();
       }
-      // An audit needs the unchanged optimized module for both clients.
-      if (std::getenv("AURORA_SIGNATURE_BASELINE")) {
+      // Re-read only this definition. Explicit options ignore positive source
+      // settings, but exclusions must survive. Marker selection also pins the
+      // full profile. Do not keep pointers to pre-optimization intrinsics.
+      Flags.try_emplace(Only);
+      if (!readAnnotations(M, Flags, FromMarkers ? AnnotationMode::Selected
+                                                : AnnotationMode::Explicit))
+        return PreservedAnalyses::all();
+      if (State->Disable != Flags[Only].Disable) {
+        M.getContext().emitError("Aurora: negative annotation changed during optimization");
+        return PreservedAnalyses::all();
+      }
+      if (FromMarkers && !State->matches(Only, Flags[Only])) {
+        M.getContext().emitError("Aurora: source profile changed during optimization");
+        return PreservedAnalyses::all();
+      }
+      // Return the same verified, unmodified IR for both audit clients.
+      if (std::getenv("AURORA_EXACT_BASELINE") ||
+          (CheckedSignature && std::getenv("AURORA_SIGNATURE_BASELINE"))) {
         if (Boundary && !confirmBoundary(M, Only))
           return PreservedAnalyses::none();
-        errs() << "Aurora signature target-hex=" << toHex(Only->getName()) << "\n";
+        errs() << (CheckedSignature ? "Aurora signature " : "Aurora exact ")
+               << "target-hex=" << toHex(Only->getName()) << "\n";
         return Boundary ? PreservedAnalyses::none() : PreservedAnalyses::all();
       }
     }
@@ -1634,7 +1689,6 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
       M.getContext().emitError("--caller requires exclusive selection");
       return PreservedAnalyses::all();
     }
-    const bool FromMarkers = Single || std::getenv("AURORA_FROM_MARKERS") != nullptr;
     if (FromMarkers && (!Only || std::getenv("AURORA_PASSES") ||
                         std::getenv("AURORA_SUB_OPS") || std::getenv("AURORA_SPLIT_NUM") ||
                         std::getenv("AURORA_FW_TIMES") || std::getenv("AURORA_FW_PROB"))) {
@@ -1663,7 +1717,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
     auto Mode = FromMarkers ? AnnotationMode::Selected
                 : Automatic ? AnnotationMode::Automatic
                             : AnnotationMode::Explicit;
-    if (!Single && !readAnnotations(M, Flags, Mode))
+    if (!Single && !CheckedExact && !readAnnotations(M, Flags, Mode))
       return PreservedAnalyses::all();
     if (!Single && (Automatic || FromMarkers) && !planAnnotations(M, Flags, Work))
       return PreservedAnalyses::all();
@@ -1673,6 +1727,10 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
           "--from-markers requires one marked definition without fw or wrap");
       return PreservedAnalyses::all();
     }
+
+    if (State && State->Kind == SelectionKind::Batch &&
+        !State->checkVetoes(M, Work, Flags))
+      return PreservedAnalyses::all();
 
     // A disabled method or a non-target must retain its complete body.
     // Remove marker intrinsics only from selected definitions and before
@@ -1852,6 +1910,8 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
       Log << " sub=" << Sub << " split=" << Split << " cases=" << Cases
           << " blocks=" << Before << "->" << After
           << " wrap=" << unsigned(P.Wrap) << " seed=" << Seed;
+      if (FromClang)
+        Log << " vetoChecked=1";
       if (!Builtins.empty())
         Log << " intBuiltins=" << Builtins.size();
       if (P.SubFilter)
@@ -1882,7 +1942,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
 };
 } // namespace
 extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
-  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.34.0", [](PassBuilder &P) {
+  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.35.0", [](PassBuilder &P) {
             // Do not change an ordinary compilation just because the plugin
             // was loaded. The driver opts in only for this compiler process.
             if (const auto *A = std::getenv("AURORA_CLANG_ANNOTATIONS");
@@ -1892,13 +1952,14 @@ extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
                 State = std::make_shared<SelectionIdentity>(
                     StringRef(Mode) == "inventory" ? SelectionKind::Inventory
                                                   : SelectionKind::Marked);
-              else if (std::getenv("AURORA_SIGNATURE"))
-                State = std::make_shared<SelectionIdentity>(SelectionKind::Signature);
-              if (State || std::getenv("AURORA_KEEP_BOUNDARY"))
-                P.registerPipelineStartEPCallback(
-                    [State](ModulePassManager &PM, OptimizationLevel) {
-                      PM.addPass(CheckSelectionPass(State));
-                    });
+              else if (hasExplicitTarget())
+                State = std::make_shared<SelectionIdentity>(SelectionKind::Exact);
+              else
+                State = std::make_shared<SelectionIdentity>(SelectionKind::Batch);
+              P.registerPipelineStartEPCallback(
+                  [State](ModulePassManager &PM, OptimizationLevel) {
+                    PM.addPass(CheckSelectionPass(State));
+                  });
               P.registerOptimizerLastEPCallback([State](ModulePassManager &PM,
                                                    OptimizationLevel,
                                                    ThinOrFullLTOPhase Phase) {
