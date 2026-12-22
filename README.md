@@ -1,4 +1,4 @@
-# Aurora 0.35.2
+# Aurora 0.35.3
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -509,7 +509,24 @@ markers=sub,nosub,split,nosplit,nofla,nofw,nobcf,nofco,noindibr,nostrenc
 | `inactiveExclusions` | `nobcf`、`nofco`、`noindibr`、`nostrenc`。对应步骤未实现，这些标记不会启用任何变换。 |
 | `unsupported` | 已知但未实现的正向函数注解。选中该定义时构建仍会失败。 |
 
-旧式方法清单只接受已实现的正向名称和以上禁用项。请勿把真实业务函数列入清单。未列出的同名调用不是标记。只有禁用项时，`--from-markers` 会拒绝构建，不自动换用默认步骤。
+仅查询时，`--hikari-methods` 可以同时列出 [Hikari 函数注解表](https://github.com/HikariObfuscator/Hikari/wiki/Functions-Annotations)中的 8 个正向名称和对应的 8 个禁用项。这样同一文件中的未实现项不会挡住其他方法的查询。
+
+```sh
+markers=sub,bcf,fla,fco,fw,indibr,split,strenc,nosub,nobcf,nofla,nofco,nofw,noindibr,nosplit,nostrenc
+./Engine/clang-module macosx Inventory Engine/Tests/Inventory.m --hikari-methods "$markers" --before-inline
+```
+
+[查询样例](Engine/Tests/Inventory.m) 每个方法只有一个标记，另有一个普通外部调用。方法返回 `void`，用于核对名称和作用域，不是数值编译示例。
+
+| 函数标记 | 正向查询 | 反向查询 | 编译限制 |
+|---|---|---|---|
+| `sub`、`split`、`fla` | `sourceSteps` | `excluded` | 只处理支持的函数子集 |
+| `fw` | `sourceSteps` | `excluded` | 受调用形式限制，严格单函数模式不增加辅助定义 |
+| `bcf`、`fco`、`indibr`、`strenc` | `unsupported` | `inactiveExclusions` | 没有实现。正向名称仅限查询，不能用于构建 |
+
+如果旧式清单包括仅限查询的正向名称，构建、原生对照（`--plain`）、库和审计都会拒绝整份清单，不会把相应调用当作空语句。查询也不接受未知或重复名称。
+
+请勿把真实业务函数列入清单。未列出的同名调用不是标记。只有禁用项时，`--from-markers` 会拒绝构建，不自动换用默认步骤。
 
 ### 在旧式源文件中核对一个方法
 

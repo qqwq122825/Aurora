@@ -1,4 +1,4 @@
-AURORA   /   Swift + LLVM 21   ·   0.35.2
+AURORA   /   Swift + LLVM 21   ·   0.35.3
 适用于 macOS 的源码预览，独立实现，不是 Hikari 的完整移植版。
 
 01  只处理一个函数（推荐）
@@ -230,11 +230,12 @@ vectorSub 是已替换的向量指令数，计入 sub 总数；为零时不显�
 使用 Apple Clang 编译，不运行 Aurora 变换。也可使用 --rules Engine/Tests/LegacyMethods.rules。
 未开启选项时，hikari_ 开头的普通调用不会因为名字被删除。
 
-清单可包含 sub、split、fla、fw、nosub、nosplit、nofla、nofw，以及只表示禁用的 nobcf、nofco、noindibr、nostrenc。
+构建清单可包含 sub、split、fla、fw、nosub、nosplit、nofla、nofw，以及只表示禁用的 nobcf、nofco、noindibr、nostrenc。
 不带 hikari_ 前缀，不能重复。四个仅禁用名称不代表已实现相应步骤。要先查看可以选择的方法，请运行：
   ./Engine/clang-module macosx GaugeScan Engine/Tests/Exclusions.m --hikari-methods sub,nosub,split,nosplit,nofla,nofw,nobcf,nofco,noindibr,nostrenc --explain
 Functions.txt 按方法列出有效正向标记 sourceSteps、已禁用项 excluded 和本来就不可用的禁用项 inactiveExclusions。
-unsupported 表示存在已知但尚未实现的正向函数注解。查询不生成对象；输出 IR 保留编译标记。
+仅查询时，--before-inline 和 --explain 的旧式清单还允许 bcf、fco、indibr、strenc。
+这些名称标为 unsupported，不代表已实现。若把它们列入构建、原生对照或审计清单，会拒绝输出。查询不生成对象；输出 IR 保留编译标记。
 多个源文件共享声明时，可显式使用库模式：
   ./Aurora.command --library macosx MeterLegacy --single-marked --objc-arc --hikari-methods sub,nosub Engine/Tests/MeterActive.m Engine/Tests/MeterFixed.mm
 库模式以列出的全部 .m / .mm 文件合计检查保留名称，允许单个文件没有标记。

@@ -204,7 +204,7 @@ for step in bcf fco indibr strenc; do
     ./clang-module macosx "$tmp/check-$step" "$tmp/unsupported.c" --explain | grep -q "unsupported=$step"
     ./clang-module macosx "$tmp/early-$step" "$tmp/unsupported.c" --before-inline | grep -q "unsupported=$step"
     reject 'unsupported flag:' "$tmp/unsupported.c" --only marked
-    reject 'use distinct' "$fixture" --hikari-methods "$step"
+    reject 'unsupported method markers' "$fixture" --hikari-methods "$step"
 done
 reject 'no active markers' "$fixture" --hikari-methods "$all" --from-markers --only '+[Gauge idle:]'
 reject 'negative annotation' "$fixture" --hikari-methods "$all" --only '+[Gauge fixed:]'
@@ -284,3 +284,38 @@ reject 'use distinct' Tests/LegacyMethods.m --before-inline --hikari-methods sub
 reject 'standalone direct call' "$tmp/condition.m" --hikari-methods sub --before-inline
 reject 'usage:' Tests/LegacyMethods.m --hikari-methods sub --before-inline --only '+[LegacySensor level:]'
 echo 'early: PASS sdk=3 languages=2 ordinary=ok macro=ok arc=ok ir=unchanged rejected=3'
+
+# Inventory of all documented spellings is distinct from build support.
+inventory=sub,bcf,fla,fco,fw,indibr,split,strenc,nosub,nobcf,nofla,nofco,nofw,noindibr,nosplit,nostrenc
+for ext in m mm; do
+    src="$tmp/Inventory.$ext"
+    cp Tests/Inventory.m "$src"
+    for query in before-inline explain; do
+        scan="$tmp/inventory-$query-$ext"
+        ./clang-module macosx "$scan" "$src" --hikari-methods "$inventory" "--$query" >"$scan.list"
+        cmp "$scan.list" "$scan/Functions.txt"
+        [[ ! -e "$scan/Module.o" ]]
+        grep -q 'call .*hikari_real' "$scan/Module.ll"
+        python3 - "$scan.list" <<'PY'
+from pathlib import Path
+import sys
+fields = {'sourceSteps', 'unsupported', 'excluded', 'inactiveExclusions'}
+profiles = {}
+for line in Path(sys.argv[1]).read_text().splitlines():
+    name, *parts = line.split('\t')
+    profiles[name] = {k: v for k, v in (p.split('=', 1) for p in parts) if k in fields}
+assert profiles['+[Inventory ordinary]'] == {}
+for step in ('sub', 'split', 'fla', 'fw', 'bcf', 'fco', 'indibr', 'strenc'):
+    available = step in ('sub', 'split', 'fla', 'fw')
+    expected = {'sourceSteps': step} if available else {'sourceSteps': 'none', 'unsupported': step}
+    assert profiles['+[Inventory '+step+']'] == expected
+    key = 'excluded' if available else 'inactiveExclusions'
+    assert profiles['+[Inventory no'+step+']'] == {'sourceSteps': 'none', key: 'no'+step}
+PY
+    done
+    reject 'unsupported method markers' "$src" --hikari-methods "$inventory" --plain
+    reject 'unsupported method markers' "$src" --hikari-methods "$inventory" --only '+[Inventory sub]'
+    reject 'use distinct' "$src" --hikari-methods fake --before-inline
+    cmp "$src" Tests/Inventory.m
+done
+echo 'inventory: PASS languages=2 stages=2 flags=16 ordinary=ok rejected=6'

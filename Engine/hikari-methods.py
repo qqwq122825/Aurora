@@ -10,8 +10,9 @@ import subprocess
 import sys
 
 STEPS = {'sub', 'split', 'fla', 'fw'}
-EXCLUSIONS_ONLY = {'nobcf', 'nofco', 'noindibr', 'nostrenc'}
-ALLOWED = STEPS | {'no' + step for step in STEPS} | EXCLUSIONS_ONLY
+QUERY_ONLY = {'bcf', 'fco', 'indibr', 'strenc'}
+ALL = STEPS | QUERY_ONLY
+EXCLUSIONS = {'no' + step for step in ALL}
 
 
 def require(condition, message):
@@ -149,9 +150,14 @@ def main():
     steps, mode, *compiler = sys.argv[3:]
     names = steps.split(',')
     require(source.suffix in ('.m', '.mm'), 'requires a .m or .mm input')
-    require(len(set(names)) == len(names) and set(names) <= ALLOWED,
-            'use distinct sub, split, fla, fw, their no-prefixed forms, '
-            'or the exclusions nobcf, nofco, noindibr, nostrenc')
+    # Inventory is allowed to describe an unsupported request, not execute
+    # or erase it. In particular, plain builds must never discard these calls.
+    require(len(set(names)) == len(names) and set(names) <= (ALL | EXCLUSIONS),
+            'use distinct known method markers without the hikari_ prefix')
+    unsupported = sorted(set(names) & QUERY_ONLY)
+    require(not unsupported or mode in ('before-inline', 'explain'),
+            'unsupported method markers: ' + ', '.join(unsupported) +
+            '; available for inventory only (--before-inline or --explain)')
     reserved = {'hikari_' + s: s for s in names}
     text = source.read_bytes()
     with (work / 'syntax.json').open('w+b') as f:
