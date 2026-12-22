@@ -48,7 +48,168 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def words(folder, layer, build, native, current):
+def definitions(path):
+    # LLVM prints both quoted Swift names and \01-prefixed Apple method labels.
+    text = read(path).decode()
+    result = {}
+    for m in re.finditer(r'^define [^\n]*?@("[^"]+"|[^ (]+)\([^\n]*\n.*?^\}', text, re.M | re.S):
+        name = m[1].strip('"')
+        if name.startswith(r'\01'):
+            name = name[3:]
+        check(name not in result, 'ambiguous symbol: ' + name)
+        result[name] = m[0]
+    check(len(result) == len(re.findall(r'^define ', text, re.M)), 'incomplete IR symbol table')
+    return result
+
+
+def archive_object(data, expected):
+    """The audit writer produces thin-architecture BSD ar files with one object."""
+    check(data.startswith(b'!<arch>\n'), 'invalid static archive')
+    pos, member = 8, None
+    index = False
+    while pos < len(data):
+        header = data[pos:pos+60]
+        check(len(header) == 60 and header[58:] == b'\x60\n' and header[48:58].strip().isdigit(),
+              'malformed archive header')
+        size = int(header[48:58])
+        pos += 60
+        end = pos + size
+        check(end <= len(data), 'truncated archive')
+        name = header[:16].rstrip()
+        if name.startswith(b'#1/'):
+            check(name[3:].isdigit(), 'invalid extended archive name')
+            n = int(name[3:])
+            check(0 < n <= size, 'bad archive name length')
+            name = data[pos:pos+n].rstrip(b'\0')
+            pos += n
+        else:
+            name = name.removesuffix(b'/')
+        if name in (b'__.SYMDEF', b'__.SYMDEF SORTED', b'__.SYMDEF_64', b'__.SYMDEF_64 SORTED'):
+            check(not index and member is None, 'unexpected archive index')
+            index = True
+        else:
+            check(name == expected and member is None, 'unexpected or duplicate archive member')
+            member = data[pos:end]
+        if size % 2:
+            check(data[end:end+1] == b'\n', 'bad archive padding')
+        pos = end + size % 2
+    check(member, 'missing archive object')
+    return member
+
+
+def verify_inputs(root, report):
+    build = root/'Build'
+    check(build.is_dir() and not build.is_symlink(), 'invalid IR directory')
+    check(sha(read(build/'Scene.ll')) == report['input_sha256'], 'source IR digest mismatch')
+    if report['runtime'] == 'matched':
+        check(sha(read(build/'Client.o')) == report['client_object_sha256'], 'client object mismatch')
+    target = report['symbol']
+    before, after = (definitions(build/name) for name in ('Normal.ll', 'Result.ll'))
+    check(before.keys() == after.keys() and len(before) == report['defined'] and
+          [n for n in before if before[n] != after[n]] == [target], 'unexpected IR scope')
+    check(report['ir_sha256'] == {'Plain': sha(before[target].encode()),
+                                  'Only': sha(after[target].encode())}, 'target IR mismatch')
+    if report['schema'] == 2:
+        check(report['ir_files'] == {n: sha(read(build/n)) for n in ('Normal.ll', 'Result.ll')},
+              'IR file digest mismatch')
+    base = report['module']
+    check(base is None or (isinstance(base, str) and re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', base)),
+          'invalid module name')
+    base = base or 'Module'
+    for kind in ('Plain', 'Only'):
+        folder = root/kind
+        info = report['builds'][kind]
+        data = read(folder/('lib'+base+'.a'))
+        check(len(data) == info['archive_bytes'], 'archive length mismatch')
+        if report['schema'] == 2:
+            check(sha(data) == info['archive_sha256'], 'archive digest mismatch')
+        obj = read(folder/(base+'.o'))
+        check(sha(obj) == info['member_sha256'] and
+              obj == archive_object(data, (base+'.o').encode()), 'archived object mismatch')
+    x, y = (report['builds'][k]['member_sha256'] for k in ('Plain', 'Only'))
+    check(report['member_equal'] is (x == y), 'inconsistent member comparison')
+    # v1 demo reports recorded only PreviewCurve peers, not the whole Swift module.
+    limited = report['schema'] == 1 and report['demo']
+    return {n if n.startswith(('+[', '-[')) else '_'+n for n in before
+            if not limited or n.startswith('$s11AuroraScene12PreviewCurve')}
+
+
+def peer_ranges(entries, image, info, peers):
+    """Recompute all recorded peer hashes from the verified image, not from mnemonics."""
+    lo, hi = info['text_start'], info['text_end']
+    base = info['file_offset'] - (info['symbol_start'] - lo)
+    check(0 <= base and base + hi-lo <= len(image), 'invalid text file range')
+    starts, names = {}, {}
+    for addr, name in entries:
+        start = int(addr, 16)
+        if not lo <= start < hi:
+            continue
+        # A branch to a shared address does not prove which alias was used.
+        names[start] = name if start not in names else None
+        if name in peers:
+            check(name not in starts, 'ambiguous peer symbol')
+            starts[name] = start
+    bounds = sorted(names) + [hi]
+    ends = dict(zip(bounds, bounds[1:]))
+    records = {}
+    for name, start in starts.items():
+        end = ends[start]
+        check(start % 4 == end % 4 == 0, 'unaligned peer range')
+        records[name] = (start, image[base+start-lo:base+end-lo])
+    check({n: sha(code) for n, (_, code) in records.items()} == info['nearby'],
+          'neighbor set or bytes differ')
+    return records, {addr: name for addr, name in names.items() if name in records}
+
+
+def displacement_sites(left, right, old_names, new_names):
+    """Only changed B/BL words with the same uniquely named text entry qualify."""
+    start, a = left
+    new_start, b = right
+    if len(a) != len(b):
+        return []
+    sites = []
+    for i in range(0, len(a), 4):
+        x, y = (int.from_bytes(code[i:i+4], 'little') for code in (a, b))
+        if x == y:
+            continue
+        op = x >> 26
+        if op not in (0b000101, 0b100101) or y >> 26 != op:
+            return []
+        old_delta, new_delta = (4 * (((v & 0x3ffffff) ^ 0x2000000) - 0x2000000)
+                                for v in (x, y))
+        old_target, new_target = start+i+old_delta, new_start+i+new_delta
+        name = old_names.get(old_target)
+        if not name or new_names.get(new_target) != name:
+            return []
+        sites.append(dict(offset=i, opcode='bl' if op == 0b100101 else 'b', destination=name,
+                          plain_pc=start+i, only_pc=new_start+i,
+                          plain_delta=old_delta, only_delta=new_delta))
+    return sites
+
+
+def peer_review(layer, native, snapshots, peers, report):
+    (a, old_names), (b, new_names) = snapshots
+    other = sorted((a.keys() & b.keys()) - {native})
+    unchanged, relative, different = [], [], []
+    for name in other:
+        if a[name][1] == b[name][1]:
+            unchanged.append(name)
+            continue
+        sites = (displacement_sites(a[name], b[name], old_names, new_names)
+                 if layer == 'executable' else [])
+        if sites:
+            relative.append(dict(symbol=name, sites=sites))
+        else:
+            different.append(name)
+    matches = [name for name in other if a[native][1] == b[name][1]]
+    check(report['comparison'][layer]['comparable_neighbors'] == len(other)
+          and report[layer+'_unchanged'] == unchanged and report[layer+'_other_matches'] == matches,
+          'inconsistent neighbor comparison')
+    return dict(compared=len(other), unchanged=len(unchanged), displacement_only=relative,
+                other_changes=different, missing_plain=sorted(peers-a.keys()),
+                missing_only=sorted(peers-b.keys()))
+
+def words(folder, layer, build, native, current, peers):
     prefix, filename = LAYERS[layer]
     info = build[layer]
     start, end = info['symbol_start'], info['symbol_end']
@@ -91,11 +252,12 @@ def words(folder, layer, build, native, current):
               'image or target range mismatch')
     else:
         check(code in image, 'instruction sequence missing in legacy image')
-    return result
+    snapshot = peer_ranges(entries, image, info, peers) if peers is not None else None
+    return result, snapshot
 
 
-def review(root, report):
-    check(type(report['schema']) is int and report['schema'] == 1 and
+def review(root, report, scope=False):
+    check(type(report['schema']) is int and report['schema'] in (1, 2) and
           report['target'] == TARGET, 'unsupported audit format')
     symbol = report['symbol']
     check(isinstance(symbol, str) and symbol and symbol.isprintable() and
@@ -107,16 +269,24 @@ def review(root, report):
     check(set(report['comparison']) == set(layers) and set(report['builds']) == {'Plain', 'Only'},
           'incomplete report')
     current = 'file_offset' in report['builds']['Plain']['archive']
+    scope = scope or report['schema'] == 2
+    check(not scope or current, 'scope requires a file-offset audit')
+    for name in ('Plain', 'Only'):
+        folder = root/name
+        check(folder.is_dir() and not folder.is_symlink(), 'invalid build directory')
+    peers = verify_inputs(root, report) if scope else None
+    snapshots = {key: [] for key in layers}
     data = {key: [] for key in layers}
     outputs = []
     for name in ('Plain', 'Only'):
         folder = root/name
-        check(folder.is_dir() and not folder.is_symlink(), 'invalid build directory')
         build = report['builds'][name]
         check(('executable' in build) == (runtime == 'matched'), 'inconsistent runtime')
         for key in layers:
             check(('file_offset' in build[key]) == current, 'inconsistent range metadata')
-            data[key].append(words(folder, key, build, native, current))
+            target, snapshot = words(folder, key, build, native, current, peers)
+            data[key].append(target)
+            snapshots[key].append(snapshot)
         if runtime == 'matched':
             output = read(folder/'stdout.bin')
             check(sha(output) == build['stdout_sha256'], 'stdout digest mismatch')
@@ -128,20 +298,33 @@ def review(root, report):
         check(summary['target_equal'] is (a == b) and
               summary['instruction_delta'] == len(b)-len(a), 'inconsistent comparison')
         results[key] = compare(a, b)
-    return dict(symbol=symbol, runtime=runtime, layers=results,
-                verification='file-offset' if current else 'legacy-sequence')
+    result = dict(symbol=symbol, runtime=runtime, layers=results,
+                  verification='file-offset' if current else 'legacy-sequence')
+    if scope:
+        check(native in peers, 'selected symbol outside audit scope')
+        result['scope'] = dict(definitions=report['defined'], tracked=len(peers),
+                               archives='full-digest' if report['schema'] == 2 else 'member-only',
+                               layers={k: peer_review(k, native, snapshots[k], peers, report)
+                                       for k in layers})
+    return result
 
 
 def main():
     parser = argparse.ArgumentParser(prog='./Aurora.command --review')
     parser.add_argument('directory', type=Path)
-    root = parser.parse_args().directory
+    parser.add_argument('--scope', action='store_true',
+                        help='also check archive members, IR and recorded neighbors on schema 1')
+    args = parser.parse_args()
+    root = args.directory
     try:
         check(root.is_dir() and not root.is_symlink(), 'expected an audit directory')
         report = json.loads(read(root/'summary.json'))
-        result = review(root, report)
+        result = review(root, report, args.scope)
+        saved = dict(result)
+        if report['schema'] == 1:
+            saved.pop('scope', None)
         if result['verification'] == 'file-offset' or 'instruction_review' in report:
-            check(result == report['instruction_review'], 'saved review differs')
+            check(saved == report['instruction_review'], 'saved review differs')
     except (KeyError, TypeError, ValueError, OSError, RecursionError) as exc:
         parser.error('invalid or incomplete audit: ' + str(exc))
     print(json.dumps(result, indent=2))

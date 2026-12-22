@@ -16,7 +16,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 TOOLS = Path(os.environ.get('LLVM_ROOT', '/opt/homebrew/opt/llvm@21')) / 'bin'
 sys.dont_write_bytecode = True
-from instruction_review import TARGET, review
+from instruction_review import TARGET, definitions, review
 DEMO = '$s11AuroraScene12PreviewCurveV5levelys5UInt8Vs6UInt16VF'
 CXX = {'.cc', '.cpp', '.cxx', '.mm'}
 CLANG = CXX | {'.c', '.m'}
@@ -127,20 +127,6 @@ def options():
         if args.split_num and 'split' not in steps:
             p.error('--split-num needs split')
     return args
-
-
-def definitions(path):
-    # LLVM prints both quoted Swift names and \01-prefixed Apple method labels.
-    text = path.read_text()
-    result = {}
-    for m in re.finditer(r'^define [^\n]*?@("[^"]+"|[^ (]+)\([^\n]*\n.*?^\}', text, re.M | re.S):
-        name = m[1].strip('"')
-        if name.startswith(r'\01'):
-            name = name[3:]
-        require(name not in result, 'ambiguous symbol: ' + name)
-        result[name] = m[0]
-    require(len(result) == len(re.findall(r'^define ', text, re.M)), 'incomplete IR symbol table')
-    return result
 
 
 def machine(file, prefix, run, symbol, peers, linked=False):
@@ -388,11 +374,12 @@ def audit(args, out):
     require(llvm.startswith('21.'), 'LLVM 21 required')
     build = out/'Build'
     before, after, stats = build_ir(args, build, sdk, run)
-    report = dict(schema=1, demo=args.demo, symbol=args.only, signature=args.signature, defined=len(before), changed=[args.only], stats=stats,
+    report = dict(schema=2, demo=args.demo, symbol=args.only, signature=args.signature, defined=len(before), changed=[args.only], stats=stats,
                   single_marked=args.single_marked, keep_boundary=args.keep_boundary, direct_calls=args.direct_calls,
                   objc_arc=args.objc_arc, client_arc=args.client_arc, foundation=args.foundation,
                   hikari_methods=args.legacy, from_markers=args.from_markers,
                   target=TARGET, module=args.module, passes=args.passes, sub_ops=args.sub_ops, split_num=args.split_num,
+                  ir_files={n: sha((build/n).read_bytes()) for n in ('Normal.ll', 'Result.ll')},
                   ir_sha256={label: sha(defs[args.only].encode()) for label, defs in
                              [('Plain', before), ('Only', after)]},
                   source=str(args.source), input_sha256=sha((build/'Scene.ll').read_bytes()),
@@ -403,7 +390,7 @@ def audit(args, out):
         return name if name.startswith(('+[', '-[')) else '_' + name
 
     symbol = native(args.only)
-    peers = {native(n) for n in before if not args.demo or n.startswith('$s11AuroraScene12PreviewCurve')}
+    peers = {native(n) for n in before}
     base = args.module or 'Module'
     link = link_command(args, build, sdk, run) if args.run_client else None
     results = []
@@ -424,6 +411,7 @@ def audit(args, out):
         member = folder/'from-archive.o'
         member.write_bytes(extracted)
         info = dict(archive=machine(member, folder/'archive', run, symbol, peers),
+                    archive_sha256=sha(archive.read_bytes()),
                     archive_bytes=archive.stat().st_size, member_sha256=sha(extracted))
         if link:
             exe = folder/'Client'
@@ -461,7 +449,7 @@ def render(out, report):
     plain, only = report['builds'].values()
     comparison = report['comparison']
     heading = '相同' if comparison['archive']['target_equal'] else '不同'
-    md = ['# Aurora 0.26.0 · 单函数静态对照', '',
+    md = ['# Aurora 0.27.0 · 单函数静态对照', '',
           f'**静态库中目标符号的指令字节{heading}。** 统一使用同一份优化后的 IR 和同一后端。',
           f'共 {report["defined"]} 个原始函数定义，只有指定函数的 IR 发生变化，未增删函数。', '',
           '~~~text', *([report['signature']] if report['signature'] else []), report['symbol'], report['stats'].strip(), '~~~', '',
@@ -476,6 +464,7 @@ def render(out, report):
             md.append('|%s|%s|%d|%d|%d|%d|%d|%d|' % (title, kind, m['instructions'], m['bytes'],
                       m['branches'], m['conditional'], m['backward'], m['indirect']))
     md += ['', '## 对照与限制', '', '- 以 __text 的末地址为上限，不计入相邻的链接器桩。']
+    md.append('- 离线范围复核：两份静态库的完整摘要、实际成员、原始对象及两份 IR 定义对照均已核对。')
     if report['objc_arc']:
         md.append('- 目标源码启用 Objective-C ARC；两组从同一份 IR 构建。')
     if report['client_arc']:
@@ -504,6 +493,20 @@ def render(out, report):
         status = '相同' if delta['target_equal'] else '不同'
         label = '归档' if layer == 'archive' else '链接后'
         md.append(f'- {label}：目标指令字节{status}。其他可比较的符号中，{n}/{delta["comparable_neighbors"]} 个的指令字节未变。')
+        scope = report['instruction_review']['scope']['layers'][layer]
+        relative = scope['displacement_only']
+        if relative:
+            item = relative[0]
+            site = item['sites'][0]
+            md.append(f'  - {len(relative)} 个非目标符号的差异仅限直接跳转位移。'
+                      f'首例 {item["symbol"]} +{site["offset"]:#x}：{site["opcode"].upper()} 位移从 '
+                      f'{site["plain_delta"]} 到 {site["only_delta"]} 字节，仍指向 {site["destination"]}。')
+        if scope['other_changes']:
+            md.append(f'  - 另有 {len(scope["other_changes"])} 个非目标符号出现其他字节变化。'
+                      '名称见 summary.json 的 other_changes；仅凭字节差异不能确定变化原因。')
+        if scope['missing_plain'] or scope['missing_only']:
+            md.append(f'  - 无法定位的候选符号：Plain {len(scope["missing_plain"])} 个，'
+                      f'Only {len(scope["missing_only"])} 个。不计为相同。')
         detail = report['instruction_review']['layers'][layer]
         category = detail['classification']
         offsets = detail['changed_offsets']
@@ -545,5 +548,5 @@ if __name__ == '__main__':
             audit(args, work)
             require(not os.path.lexists(args.out), 'output already exists')
             work.rename(args.out)
-    except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+    except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as error:
         raise SystemExit('audit: ' + str(error))

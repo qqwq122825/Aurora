@@ -1,4 +1,4 @@
-# Aurora 0.26.0
+# Aurora 0.27.0
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -43,7 +43,32 @@ Aurora 是独立实现，兼容 [Hikari 的部分函数标记](https://github.co
 
 `changed_offsets` 是相对各自函数入口的字节偏移。例如 `[16]` 表示第 5 条指令不同。分类依据是机器码而非助记符，不判定可读性或功能等价。
 
-新报告用 `otool` 和 `llvm-objdump` 交叉核对节边界。复核时按保存的文件偏移检查提取的对象和客户端原始字节、哈希、符号范围及已有的标准输出。含完整边界的旧版报告没有文件偏移，只核对机器码序列是否存在（`legacy-sequence`）。报告内部一致不代表来源可信，也不等于重新验证整份归档或重定位。
+### 如何确认只改了一个函数？
+
+从 0.27.0 起，`--audit` 生成第 2 版报告，`--review` 默认复查 `scope`。例如：
+
+```sh
+./Aurora.command --audit CheckScope --source Engine/Tests/SingleMarked.cpp \
+  --single-marked --run-client Engine/Tests/BoundaryClient.c
+./Aurora.command --review CheckScope
+```
+
+1. **IR 定义**：从 `Build/Normal.ll` 和 `Build/Result.ll` 重新列出全部定义，并核对是否只改变了指定定义。验证输入、对照和结果文件摘要。这里只比较打印出的函数定义，不涵盖所有模块级元数据或内联副本。
+2. **静态库**：核对两份 `.a` 的完整摘要，直接读取单对象归档，逐字节比对其中的对象、原始对象和提取副本。只接受本工具生成的 BSD 单对象格式；不调用归档工具，不执行报告内的代码。
+3. **非目标函数**：生成时通过 `otool` 与 `llvm-objdump` 交叉核对节边界。复核时用保存的符号表和文件偏移，从对象和已链接程序重新计算可定位符号的指令摘要。新报告对整个模块查找同名文本符号，不再只抽取 Swift 示例中的一组函数。
+
+`scope.layers.archive` 和 `scope.layers.executable` 分开统计。后者仅在实际运行过客户端时提供。
+
+|字段|含义|
+|---|---|
+|`compared` / `unchanged`|两边可定位的非目标符号数 / 其中指令字节相同的数量。|
+|`displacement_only`|仅限链接后程序：所有差异处都是同类型的 ARM64 B 或 BL，相对位移变化但仍指向同名且地址唯一的已跟踪函数入口。记录函数内偏移、两边的指令地址和有符号位移。|
+|`other_changes`|其他字节变化，包括长度变化、无法解析或目标不一致的跳转。不自动归因为另一函数被处理。|
+|`missing_plain` / `missing_only`|在对应构建中没有定位到的候选符号。没有计入相同数量。|
+
+**旧报告**：第 1 版默认保留原输出。若具备文件偏移和完整文件，可用 `./Aurora.command --review 旧报告目录 --scope` 追加范围检查。旧版缺少整库摘要，只验证实际成员（`member-only`），覆盖范围也以当时记录的候选符号为准。只有指令序列的旧报告（`legacy-sequence`）不支持追加检查。
+
+内部一致性不是来源认证。此检查不验证代码签名、所有重定位、语义等价或人工阅读难度。请保留完整报告目录，不要只保留 `summary.json`。
 
 ## 核对自己的单个函数
 

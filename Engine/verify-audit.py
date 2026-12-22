@@ -99,6 +99,97 @@ def test_review(out, report):
     print('review: PASS rejected=10 readOnly=ok')
 
 
+def test_scope(out, report):
+    """Every negative case edits a disposable report, never the program source."""
+    view = report['instruction_review']
+    scope = view['scope']
+    require(report['schema'] == 2 and scope['archives'] == 'full-digest'
+            and scope['tracked'] == scope['definitions'] == 4, 'incomplete scope')
+    require(scope['layers']['archive']['unchanged'] == 3, 'unexpected changed neighbor')
+    original = {p: digest(p) for p in out.rglob('*') if p.is_file()}
+    summary = out/'summary.json'
+    saved = summary.read_bytes()
+    count = 0
+    for name in ('Only/libModule.a', 'Plain/libModule.a', 'Only/Module.o', 'Build/Normal.ll',
+                 'Build/Result.ll', 'Build/Scene.ll', 'Build/Client.o'):
+        path = out/name
+        raw = path.read_bytes()
+        path.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+        review_report(out)
+        path.write_bytes(raw)
+        count += 1
+    for fields, value in [
+        (('defined',), 5),
+        (('module',), '../escape'),
+        (('comparison', 'archive', 'comparable_neighbors'), 0),
+        (('builds', 'Plain', 'archive', 'nearby', '_other'), '0'*64),
+        (('builds', 'Only', 'executable', 'nearby'), {}),
+        (('archive_unchanged',), []),
+        (('executable_other_matches',), ['_unknown']),
+        (('instruction_review', 'scope', 'layers', 'archive', 'unchanged'), 20),
+    ]:
+        changed = json.loads(saved)
+        node = changed
+        for field in fields[:-1]:
+            node = node[field]
+        node[fields[-1]] = value
+        summary.write_text(json.dumps(changed))
+        review_report(out)
+        count += 1
+    summary.write_bytes(saved)
+    # A recomputed digest of an altered archive must not replace comparing
+    # its actual member against the independently extracted object.
+    archive = out/'Only/libModule.a'
+    raw = archive.read_bytes()
+    for data in (raw[:-1]+bytes([raw[-1]^1]), raw+raw[8:], raw[:-12], b'!<thin>\n'+raw[8:]):
+        archive.write_bytes(data)
+        changed = json.loads(saved)
+        changed['builds']['Only'].update(archive_sha256=digest(archive), archive_bytes=len(data))
+        summary.write_text(json.dumps(changed))
+        review_report(out)
+        count += 1
+    archive.write_bytes(raw)
+    summary.write_bytes(saved)
+    path = out/'Build/Result.ll'
+    raw = path.read_bytes()
+    path.write_bytes(raw.replace(b'@other(', b'@different('))
+    changed = json.loads(saved)
+    changed['ir_files']['Result.ll'] = digest(path)
+    summary.write_text(json.dumps(changed))
+    review_report(out)
+    count += 1
+    path.write_bytes(raw)
+    summary.write_bytes(saved)
+    for path in (archive, out/'Build'):
+        real = path.rename(out/'original')
+        path.symlink_to(real)
+        review_report(out)
+        path.unlink()
+        real.rename(path)
+        count += 1
+    review_report(out, view)
+    require(original == {p: digest(p) for p in out.rglob('*') if p.is_file()}, 'scope review wrote files')
+    print(f'scope: PASS rejected={count} archive=checked IR=checked readOnly=ok')
+
+
+def test_displacements():
+    from instruction_review import displacement_sites
+    # Use fixed instruction words with positive and negative displacements.
+    # Identical destinations are resolved by unique name, not raw address.
+    left = (0x100, bytes.fromhex('feffff97 02000014'))
+    right = (0x120, bytes.fromhex('f7ffff97 03000014'))
+    a = {0xf8: 'foo', 0x10c: 'bar'}
+    b = {0xfc: 'foo', 0x130: 'bar'}
+    sites = displacement_sites(left, right, a, b)
+    require([(s['offset'], s['opcode'], s['destination'], s['plain_delta'], s['only_delta'])
+             for s in sites] == [(0, 'bl', 'foo', -8, -36), (4, 'b', 'bar', 8, 12)], 'B/BL mismatch')
+    for target, names in [(right, {**b, 0xfc: 'other'}), (right, {}),
+                          ((0x120, bytes.fromhex('f7ffff17 03000014')), b),
+                          ((0x120, bytes.fromhex('f7ffff97 1f2003d5')), b),
+                          ((0x120, right[1][:4]), b)]:
+        require(not displacement_sites(left, target, a, names), 'false displacement match')
+    print('scope: PASS B/BL signed=ok differentTarget=ok unresolved=ok mixed=ok')
+
 def test_words():
     import sys
     sys.dont_write_bytecode = True
@@ -302,6 +393,7 @@ def verify(tmp):
     verify_marker_profiles(tmp)
     verify_legacy(tmp)
     test_words()
+    test_displacements()
     source = tmp/'有空格 Partition.c'
     source.write_bytes((TESTS/'Partition.c').read_bytes())
     selected = ['--source', source, '--only', 'level']
@@ -310,6 +402,7 @@ def verify(tmp):
                    '--run-client', client, expected='inputs=131072 mismatch=0')
     require('splitNum=2 source=only' in single['stats'], 'wrong profile')
     test_review(tmp/'C 输出', single)
+    test_scope(tmp/'C 输出', single)
     # Check the report against the emitted bytes, not assumptions about codegen.
     for layer in ('archive', 'executable'):
         a, b = (single['builds'][k][layer] for k in ('Plain', 'Only'))
