@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-version=0.12.0
+version=0.13.0
 if [[ ${1:-} == --version ]]; then echo "aurora-swift-check $version"; exit 0; fi
 if [[ ${1:-} != --export && ${1:-} != --audit && $# -gt 1 ]]; then echo 'usage: Aurora.command [--version | --make-toolchain | --build-only | --plain | --numeric | --simd | --buffers | --fw | --clang | --hikari-methods | --xcode | --audit NEW_DIRECTORY | --export NEW_DIRECTORY]' >&2; exit 2; fi
 case ${1:-} in ''|--make-toolchain|--build-only|--plain|--numeric|--simd|--buffers|--fw|--clang|--hikari-methods|--xcode|--audit|--export) ;; *) echo 'Unknown option' >&2; exit 2;; esac
@@ -47,7 +47,7 @@ fi
 "$swift" --version
 if [[ ${1:-} == --make-toolchain ]]; then
     [[ "$root" == "$bin" ]] || { echo '请从原始解压目录生成。' >&2; exit 2; }
-    dest="$root/AuroraSwift12.xctoolchain"
+    dest="$root/AuroraSwift13.xctoolchain"
     if [[ -e "$dest" || -L "$dest" ]]; then echo "目标已存在，未覆盖：$dest" >&2; exit 3; fi
     usr=$(cd "$(dirname "$swift")/.." && pwd -P)
     [[ -x "$usr/bin/clang" && -d "$usr/lib" ]] || { echo '找不到完整 Apple 工具链。' >&2; exit 4; }

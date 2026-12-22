@@ -17,7 +17,7 @@ if [[ $# -eq 2 && $1 == --build ]]; then
     build "$2"
     exit
 fi
-unset AURORA_ONLY AURORA_QUERY AURORA_SYMBOLS AURORA_RULES_FILE AURORA_ANNOTATIONS AURORA_CLANG_ANNOTATIONS
+unset AURORA_CALLER AURORA_ONLY AURORA_QUERY AURORA_SYMBOLS AURORA_RULES_FILE AURORA_ANNOTATIONS AURORA_CLANG_ANNOTATIONS
 if [[ $# -eq 2 && ( $1 == --list || $1 == --explain ) ]]; then
     work=$(mktemp -d "${TMPDIR:-/tmp}/aurora.XXXXXXXX")
     trap 'rm -rf "$work"' EXIT
@@ -27,7 +27,7 @@ if [[ $# -eq 2 && ( $1 == --list || $1 == --explain ) ]]; then
     exit
 fi
 usage() {
-    echo 'usage: Engine/aurora INPUT.ll NEW.ll [-fw_times=1..4] [-fw_prob=0..100] {SYMBOL [SYMBOL ...] | --rules FILE | --annotations | --only SYMBOL}' >&2; exit 2
+    echo 'usage: Engine/aurora INPUT.ll NEW.ll [-fw_times=1..4] [-fw_prob=0..100] {SYMBOL [SYMBOL ...] | --rules FILE | --annotations | --caller SYMBOL | --only SYMBOL}' >&2; exit 2
 }
 [[ $# -ge 3 ]] || usage
 src=$1; dst=$2; shift 2
@@ -43,7 +43,10 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 [[ $# -gt 0 ]] || usage
-if [[ $1 == --only ]]; then
+if [[ $1 == --caller ]]; then
+    [[ $# == 2 && -n ${2:-} && $2 != *$'\n'* ]] || usage
+    export AURORA_CALLER="$2"
+elif [[ $1 == --only ]]; then
     [[ $# == 2 && -n ${2:-} && $2 != *$'\n'* ]] || { echo '--only needs exactly one symbol' >&2; exit 2; }
     export AURORA_ONLY="$2"
 elif [[ $1 == --annotations ]]; then

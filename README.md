@@ -1,4 +1,4 @@
-# Aurora 0.12.0
+# Aurora 0.13.0
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -47,16 +47,31 @@ C 示例：
 
 ## 只包装一个调用者的调用点
 
-要使用 [FunctionWrapper](https://github.com/HikariObfuscator/Hikari/wiki/FunctionWrapper) 风格的调用点包装，请用一行规则 `fw project`，而不是会禁止新建函数的 `--only`：
+要使用 [FunctionWrapper](https://github.com/HikariObfuscator/Hikari/wiki/FunctionWrapper) 风格的调用点包装，用 `--caller project` 或一行规则 `fw project`。如果连内部辅助函数也不能新增，请改用 `--only`：
 
 ```sh
 ./Engine/clang-module macosx ForwardObject Engine/Tests/Forward.c --ir \
-  --rules Engine/Tests/Forward.rules -fw_times=2 -fw_prob=100
+  --caller project -fw_times=2 -fw_prob=100
 ```
 
 [示例](Engine/Tests/Forward.c) 的 `project` 调用两次 `adjust` 和一次 `tone`。这条规则只改写 `project` 的函数体，每处增加两个内部转发函数。检查 `ForwardObject/Module.ll` 和 `Aurora.log`：应出现 `fwSites=3/3 fwTimes=2`，其他调用者仍直接调用原函数。也可以省略规则，按源码 `AURORA_FUNCTION(fw)` 或 `annotate("fw")` 选择。
 
 只支持模块内已定义、直接调用的数值叶函数，不包装外部 API、间接调用或递归调用。名字和调用关系仍然可见，包装会增加体积，不能据此推断可读性大幅下降。优化后调用可能已被内联，先用 `Engine/aurora --explain INPUT.ll` 检查可用调用点。
+
+### 同一个文件里的不同设置
+
+[规则文件](Engine/Tests/ForwardProfiles.rules)可以给每个调用者单独设置参数。以下是 Aurora 对逐函数选择的扩展，参数写在函数名前，逗号之间不留空格：
+
+```text
+fw,fw_times=2,fw_prob=100 project
+fw,fw_times=1 neighbor
+```
+
+```sh
+./Engine/clang-module macosx Mixed Engine/Tests/Forward.c --ir --rules Engine/Tests/ForwardProfiles.rules
+```
+
+上例中 `project` 的三个调用点各有两层，`neighbor` 的一个调用点只有一层。其他函数不参与。每行只继承命令行默认值，不继承上一行。源码也可用 [AURORA_FUNCTION 标记](Engine/Tests/ForwardProfiles.c) 逐项设置。显式选择不使用源码正向设置，始终遵守 `nofw` 和 `nowrap`。运行 `./Aurora.command --fw` 对照六种构建。
 
 ## SIMD 单函数示例
 

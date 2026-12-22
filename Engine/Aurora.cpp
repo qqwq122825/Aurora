@@ -1,4 +1,4 @@
-// Aurora 0.12.0: bounded numeric pipelines and local integer arithmetic edits.
+// Aurora 0.13.0: bounded numeric pipelines and local integer arithmetic edits.
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -19,6 +19,7 @@
 #include "llvm/Transforms/Utils/PromoteMemToReg.h"
 #include <algorithm>
 #include <cstdlib>
+#include <optional>
 #include <random>
 #include <string>
 using namespace llvm;
@@ -536,15 +537,47 @@ struct ForwardConfig {
   unsigned Times = 1, Probability = 100;
 };
 
+// A profile is local to one selected caller. Missing fields inherit only
+// from the driver, never from a previous rule or a neighboring annotation.
+struct ForwardProfile {
+  std::optional<unsigned> Times, Probability;
+
+  bool empty() const { return !Times && !Probability; }
+
+  static bool matches(StringRef S) {
+    return S.starts_with("fw_times=") || S.starts_with("fw_prob=");
+  }
+
+  bool add(StringRef S) {
+    auto [Key, Text] = S.split('=');
+    bool Depth = Key == "fw_times";
+    auto &Field = Depth ? Times : Probability;
+    unsigned Value;
+    if ((!Depth && Key != "fw_prob") || Field || Text.empty() ||
+        (Text.size() > 1 && Text.front() == '0') ||
+        Text.getAsInteger(10, Value) ||
+        (Depth ? (Value < 1 || Value > MaxLayers) : Value > 100))
+      return false;
+    Field = Value;
+    return true;
+  }
+
+  ForwardConfig resolve(ForwardConfig Defaults) const {
+    return {Times.value_or(Defaults.Times),
+            Probability.value_or(Defaults.Probability)};
+  }
+};
+
 bool readForwardConfig(ForwardConfig &Config) {
-  auto parse = [](const char *Key, unsigned &Value, unsigned Min,
-                  unsigned Max) {
-    const char *Text = std::getenv(Key);
-    return !Text || (!StringRef(Text).getAsInteger(10, Value) && Min <= Value &&
-                     Value <= Max);
-  };
-  return parse("AURORA_FW_TIMES", Config.Times, 1, MaxLayers) &&
-         parse("AURORA_FW_PROB", Config.Probability, 0, 100);
+  ForwardProfile Defaults;
+  if (const char *Text = std::getenv("AURORA_FW_TIMES"))
+    if (!Defaults.add(std::string("fw_times=") + Text))
+      return false;
+  if (const char *Text = std::getenv("AURORA_FW_PROB"))
+    if (!Defaults.add(std::string("fw_prob=") + Text))
+      return false;
+  Config = Defaults.resolve({});
+  return true;
 }
 
 // Never rescan newly generated functions. Each selected edge has its own
@@ -592,6 +625,8 @@ struct Plan {
   Function *Fn;
   bool SSA = false;
   bool Forward = false;
+  ForwardProfile Profile;
+  ForwardConfig Config;
   SmallVector<CallInst *, 4> Sites;
   bool Sub = false, Split = false, Fla = false, Wrap = false, Local = false;
 };
@@ -611,6 +646,11 @@ bool addPlan(Module &M, SmallVectorImpl<Plan> &Work, StringRef Name,
   SmallVector<StringRef> Steps;
   Options.split(Steps, ',');
   for (auto S : Steps) {
+    if (ForwardProfile::matches(S)) {
+      if (!P.Profile.add(S))
+        return reject(Twine("invalid or duplicate fw option: ") + S);
+      continue;
+    }
     if (S == "ssa") {
       if (P.SSA)
         return reject("duplicate step: ssa");
@@ -627,6 +667,8 @@ bool addPlan(Module &M, SmallVectorImpl<Plan> &Work, StringRef Name,
       return reject(Twine("unknown or duplicate step: ") + S);
     *Flag = true;
   }
+  if (!P.Forward && !P.Profile.empty())
+    return reject("local fw options require fw on the same function");
   if (P.Forward && (P.Wrap || P.SSA || P.Fla || P.Split))
     return reject("fw can be combined only with sub");
   if (P.SSA && P.Fla)
@@ -641,6 +683,7 @@ bool addPlan(Module &M, SmallVectorImpl<Plan> &Work, StringRef Name,
 // order. Ignore other tools' attributes; fail on unknown Aurora-prefixed names.
 struct SourceFlags {
   unsigned Enable = 0, Disable = 0;
+  ForwardProfile Profile;
   SmallVector<IntrinsicInst *, 2> Markers;
 };
 using SourceMap = DenseMap<Function *, SourceFlags>;
@@ -678,14 +721,26 @@ bool validatePlan(Module &M, Plan &P, const SourceFlags &Flags) {
 
 // Explicit selectors prepopulate Flags with exactly the requested functions.
 // Do not inspect or consume method markers from any other function.
-bool readAnnotations(Module &M, SourceMap &Flags, bool Automatic) {
+bool readAnnotations(Module &M, SourceMap &Flags, bool Automatic,
+                     bool Query = false) {
   auto fail = [&](const Twine &Message) {
     M.getContext().emitError(Twine("Aurora annotations: ") + Message);
     return false;
   };
   auto collect = [&](Function *Fn, StringRef Name) -> bool {
     bool Strict = Name.consume_front("aurora:");
+    // Only prefixed parameters are ours. Explicit selection ignores positive
+    // source settings. It still respects every source veto below.
+    if (Strict && ForwardProfile::matches(Name)) {
+      if (!Automatic || Query)
+        return true;
+      if (!Fn || Fn->isDeclaration() || !Flags[Fn].Profile.add(Name))
+        return fail(Twine("invalid or duplicate fw option: ") + Name);
+      return true;
+    }
     bool Negative = Name.consume_front("no");
+    if (Query && !Negative)
+      return true;
     unsigned Bit = Name == "sub"     ? 1
                    : Name == "split" ? 2
                    : Name == "fla"   ? 4
@@ -697,6 +752,8 @@ bool readAnnotations(Module &M, SourceMap &Flags, bool Automatic) {
                     Name == "strenc";
       if (Legacy && Negative)
         return true; // An unavailable step is already disabled.
+      if (Query)
+        return true;
       if (Strict || Legacy)
         return fail(Twine("unsupported flag: ") + Name);
       return true;
@@ -746,14 +803,17 @@ bool readAnnotations(Module &M, SourceMap &Flags, bool Automatic) {
         continue;
       auto *V = dyn_cast<ConstantInt>(II->getArgOperand(0));
       if (!V || !V->isZero() || !II->use_empty() ||
-          !II->getType()->isIntegerTy(32))
+          !II->getType()->isIntegerTy(32)) {
+        if (Query)
+          continue;
         return fail("marker must be an unused i32 annotation of zero");
+      }
       if (!collect(&F, Name))
         return false;
       Flags[&F].Markers.push_back(II);
     }
   }
-  if (Automatic && Flags.empty())
+  if (!Query && Automatic && Flags.empty())
     return fail("no recognized function markers");
   return true;
 }
@@ -764,12 +824,18 @@ bool planAnnotations(Module &M, SourceMap &Flags, SmallVectorImpl<Plan> &Work) {
     auto It = Flags.find(&F);
     if (It == Flags.end())
       continue;
+    const auto &Profile = It->second.Profile;
+    if (!Profile.empty() && !(It->second.Enable & 16)) {
+      M.getContext().emitError(Twine("Aurora: ") + F.getName() +
+                               ": local fw options require a source fw marker");
+      return false;
+    }
     unsigned Active = It->second.Enable & ~It->second.Disable;
     if (!Active)
       continue;
     // Preserve pre-0.12 annotation behavior for leaves. Explicit fw rules
     // or call-site settings never silently turn into entry wrappers.
-    if ((Active & 16) && !std::getenv("AURORA_FW_TIMES") &&
+    if ((Active & 16) && Profile.empty() && !std::getenv("AURORA_FW_TIMES") &&
         !std::getenv("AURORA_FW_PROB") &&
         !llvm::any_of(instructions(F), [](Instruction &I) {
           return isa<CallBase>(I) && !isa<IntrinsicInst>(I);
@@ -784,6 +850,8 @@ bool planAnnotations(Module &M, SourceMap &Flags, SmallVectorImpl<Plan> &Work) {
       }
     if (!addPlan(M, Work, F.getName(), Options))
       return false;
+    if (Work.back().Forward)
+      Work.back().Profile = Profile;
   }
   if (!Work.empty())
     return true;
@@ -838,25 +906,38 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &MA) {
     if (const char *Mode = std::getenv("AURORA_QUERY")) {
       bool Explain = StringRef(Mode) == "explain";
+      SourceMap Vetoes;
+      if (Explain && !readAnnotations(M, Vetoes, true, true))
+        return PreservedAnalyses::all();
       for (auto &F : M) {
         if (F.isDeclaration())
           continue;
         SmallVector<CallInst *, 4> Sites;
         StringRef Why = rejection(F);
+        auto It = Vetoes.find(&F);
+        unsigned Veto = It == Vetoes.end() ? 0 : It->second.Disable;
         if (Why.empty())
           outs() << F.getName() << "\tblocks=" << F.size()
-                 << "\twrap=" << (canWrap(F) ? "yes" : "no") << "\n";
-        else if (Explain && forwardRejection(F, Sites).empty())
+                 << "\twrap=" << (canWrap(F) && !(Veto & 8) ? "yes" : "no");
+        else if (Explain && forwardRejection(F, Sites).empty()) {
+          bool Sub = !(Veto & 1) && localRejection(F).empty();
+          bool FW = !(Veto & 16);
           outs() << F.getName() << "\tblocks=" << F.size()
                  << "\twrap=no\tpasses="
-                 << (localRejection(F).empty() ? "sub,fw" : "fw")
-                 << "\tfwSites=" << Sites.size() << "\n";
-        else if (StringRef LocalWhy = localRejection(F); LocalWhy.empty())
+                 << (FW ? (Sub ? "sub,fw" : "fw") : (Sub ? "sub" : "none"))
+                 << "\tfwSites=" << (FW ? Sites.size() : 0);
+        } else if (StringRef LocalWhy = localRejection(F); LocalWhy.empty())
           outs() << F.getName() << "\tblocks=" << F.size()
-                 << "\twrap=no\tpasses=sub\tscope=local\tlimit=" << Why << "\n";
+                 << "\twrap=no\tpasses=" << (Veto & 1 ? "none" : "sub")
+                 << "\tscope=local\tlimit=" << Why;
         else if (Explain)
           outs() << F.getName() << "\trejected=" << Why
-                 << "\tlocal-rejected=" << LocalWhy << "\n";
+                 << "\tlocal-rejected=" << LocalWhy;
+        else
+          continue;
+        if (Veto & 16)
+          outs() << "\tveto=nofw";
+        outs() << "\n";
       }
       return PreservedAnalyses::all();
     }
@@ -876,8 +957,16 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
       }
     }
     bool Rules = std::getenv("AURORA_RULES_FILE");
+    const char *Caller = std::getenv("AURORA_CALLER");
+    if (Caller &&
+        (Only || Rules || std::getenv("AURORA_SYMBOLS") ||
+         std::getenv("AURORA_ANNOTATIONS") || std::getenv("AURORA_PASSES"))) {
+      M.getContext().emitError("--caller requires exclusive selection");
+      return PreservedAnalyses::all();
+    }
     bool Automatic =
-        !Only && ((FromClang && !Rules) || std::getenv("AURORA_ANNOTATIONS"));
+        !Caller && !Only &&
+        ((FromClang && !Rules) || std::getenv("AURORA_ANNOTATIONS"));
     if (((Automatic || Only) && (Rules || std::getenv("AURORA_SYMBOLS"))) ||
         (Automatic && std::getenv("AURORA_PASSES")) ||
         (Only && std::getenv("AURORA_ANNOTATIONS"))) {
@@ -889,7 +978,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
     if (Only)
       Flags.try_emplace(Only);
     else if (!Automatic) {
-      if (!readPlans(M, Work))
+      if (!(Caller ? addPlan(M, Work, Caller, "fw") : readPlans(M, Work)))
         return PreservedAnalyses::all();
       for (const Plan &P : Work)
         Flags.try_emplace(P.Fn);
@@ -924,8 +1013,8 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
     for (Plan &P : Work)
       if (!validatePlan(M, P, Flags[P.Fn]))
         return PreservedAnalyses::none();
-    ForwardConfig Config;
-    if (!readForwardConfig(Config)) {
+    ForwardConfig Defaults;
+    if (!readForwardConfig(Defaults)) {
       M.getContext().emitError("fw_times must be 1..4; fw_prob must be 0..100");
       return PreservedAnalyses::none();
     }
@@ -942,6 +1031,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
     for (Plan &P : Work) {
       if (!P.Forward)
         continue;
+      P.Config = P.Profile.resolve(Defaults);
       SmallVector<uint32_t> Key{Seed};
       for (unsigned char Byte : P.Fn->getName().bytes())
         Key.push_back(Byte);
@@ -949,10 +1039,10 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
       std::mt19937 Rng(Init);
       std::uniform_int_distribution<unsigned> Percent(0, 99);
       for (auto *&Site : P.Sites) {
-        if (Percent(Rng) >= Config.Probability)
+        if (Percent(Rng) >= P.Config.Probability)
           Site = nullptr;
         else
-          Total += Config.Times;
+          Total += P.Config.Times;
       }
       if (!P.Sub &&
           !llvm::any_of(P.Sites, [](CallInst *C) { return C != nullptr; })) {
@@ -977,7 +1067,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
       unsigned Forwarded = 0;
       for (unsigned I = 0; I < P.Sites.size(); ++I) {
         if (auto *C = P.Sites[I]) {
-          if (!forwardCall(*C, I, Config.Times)) {
+          if (!forwardCall(*C, I, P.Config.Times)) {
             M.getContext().emitError("invalid fw helper");
             return PreservedAnalyses::none();
           }
@@ -1016,11 +1106,12 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
           << " wrap=" << unsigned(P.Wrap) << " seed=" << Seed;
       if (P.Forward)
         Log << " fwSites=" << Forwarded << "/" << P.Sites.size()
-            << " fwTimes=" << Config.Times << " fwProb=" << Config.Probability;
+            << " fwTimes=" << P.Config.Times << " fwProb=" << P.Config.Probability;
       Log << (VectorSub ? " vectorSub=" + std::to_string(VectorSub) : "")
           << (P.Local ? " scope=local shape=ok" : "")
           << (P.SSA ? " ssa=1 promoted=" + std::to_string(Promoted) : "")
           << (Only        ? " source=only"
+              : Caller    ? " source=caller"
               : Automatic ? " source=annotation"
               : Rules     ? " source=rules"
                           : "")
@@ -1033,7 +1124,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
 };
 } // namespace
 extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
-  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.12.0", [](PassBuilder &P) {
+  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.13.0", [](PassBuilder &P) {
             // Do not change an ordinary compilation just because the plugin
             // was loaded. The driver opts in only for this compiler process.
             if (const auto *A = std::getenv("AURORA_CLANG_ANNOTATIONS");

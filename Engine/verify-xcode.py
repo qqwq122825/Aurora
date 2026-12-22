@@ -40,6 +40,35 @@ def simulator():
                  if '.iOS-' in k for d in devices if d['state'] == 'Booted'), None)
 
 
+def caller_consumer(src, tmp):
+    project = src / 'Xcode/AuroraSample.xcodeproj'
+    pbx = project / 'project.pbxproj'
+    original = pbx.read_text()
+    pbx.write_text(original.replace('Curve.c', 'Forward.c'))
+    args = ['xcodebuild', '-project', project, '-target', 'AuroraSample',
+            '-sdk', 'macosx', '-configuration', 'Release', 'ARCHS=' + HOST,
+            'SYMROOT=' + str(tmp / 'Caller Products'),
+            'OBJROOT=' + str(tmp / 'Caller Objects'),
+            'CODE_SIGNING_ALLOWED=NO', 'AURORA_MODE=caller',
+            'AURORA_FUNCTION=project', 'AURORA_FW_TIMES=2']
+    if os.environ.get('LLVM_ROOT'):
+        args.append('LLVM_ROOT=' + os.environ['LLVM_ROOT'])
+    try:
+        log = command(*args, 'build')
+        events = [s for s in log.splitlines() if s.startswith('Aurora ') and ' source=' in s]
+        require(len(events) == 1 and events[0].startswith('Aurora project ') and
+                events[0].endswith('fwSites=3/3 fwTimes=2 fwProb=100 source=caller'), str(events))
+        lib = tmp / 'Caller Products/Release/libAuroraSample.a'
+        exe = tmp / 'test-forward'
+        command('xcrun', '--sdk', 'macosx', 'clang', '-target', HOST + '-apple-macosx13.0',
+                src / 'Engine/Tests/ForwardClient.c', lib, '-o', exe)
+        result = command(exe)
+        require('fw inputs=65536 mismatch=0 checksum=73b20000' in result, result)
+        print('xcode: caller ' + result.strip())
+    finally:
+        pbx.write_text(original)
+
+
 def legacy_consumer(src, tmp):
     # Redirect the rule only in the isolated copy, not in the sample on disk.
     project = src / 'Xcode/AuroraSample.xcodeproj'
@@ -179,6 +208,7 @@ def check(tmp):
         restored = build('only', expect=('marked_curve',))
         require(restored == single, 'switching back failed to reproduce the original objects')
         print('xcode: ruleDependency=ok otherMembers=2/2 restored=3/3')
+    caller_consumer(src, tmp)
     legacy_consumer(src, tmp)
     print('xcode: PASS macosx=run simulator=' + ('run' if udid else 'link') + ' iphoneos=link')
 

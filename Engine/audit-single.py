@@ -116,7 +116,7 @@ def audit(out):
         report[layer+'_other_matches']=copies
         counts.append((layer,len(same),len(siblings),len(copies)))
     (out/'summary.json').write_text(json.dumps(report,indent=2,ensure_ascii=False)+'\n')
-    md=['# Aurora 0.12.0 · 单函数静态对照','',
+    md=['# Aurora 0.13.0 · 单函数静态对照','',
         '对照目标：PreviewCurve.level(_:)。两组都保留 @inline(never)，从同一份优化后的 Swift IR 出发。只有 Only 应用局部选择。','',
         '## 覆盖范围','',
         '规范化后共 %d 个已定义函数，只有 1 个函数体发生变化，没有增加包装函数。'%len(before),

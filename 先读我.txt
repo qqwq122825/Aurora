@@ -1,4 +1,4 @@
-AURORA   /   Swift + LLVM 21   ·   0.12.0
+AURORA   /   Swift + LLVM 21   ·   0.13.0
 适用于 macOS 的源码预览，独立实现，不是 Hikari 的完整移植版。
 
 01  只处理一个函数（推荐）
@@ -155,8 +155,8 @@ import AuroraScene。不应同时链接示例源码与同名二进制模块。�
 
 08  Xcode 工具链
 直接打开 Package.swift 运行 AuroraCheck 是原生对照，不会启用 Pass。
-「生成工具链.command」只在本目录生成 AuroraSwift12.xctoolchain，复用本机 Xcode。
-可直接执行 ./AuroraSwift12.xctoolchain/usr/bin/aurora-swift-check。
+「生成工具链.command」只在本目录生成 AuroraSwift13.xctoolchain，复用本机 Xcode。
+可直接执行 ./AuroraSwift13.xctoolchain/usr/bin/aurora-swift-check。
 不会安装或切换默认工具链；选中菜单也不会自动处理任意 App。
 
 09  Xcode 原生静态库工程
@@ -214,6 +214,19 @@ fw 适配内部 C 调用约定的数值方法，要求 self 和 _cmd 未参与�
 亦可分别设 AURORA_FW_TIMES 和 AURORA_FW_PROB，勿重复指定。参数不会自动选中任何函数。
 用 AURORA_SEED 调整抽样；只选 fw 却未抽中调用点时构建失败，不输出空变换。
 上限为每个调用者 64 个候选点、每个模块 256 个新增函数。仅限同模块有定义的直接数值叶调用；
-若有外部调用、递归、间接调用、不支持的 ABI 或内存操作，整个选择失败。--explain 只报告能力，不覆盖否定标记。
+若有外部调用、递归、间接调用、不支持的 ABI 或内存操作，整个选择失败。--explain 报告调用点能力，遇到 nofw 或 nowrap 时显示 veto=nofw。
 兼容旧版：仅在按源码标记选择、未指定 fw 参数、优化后没有普通调用时，将叶函数上的 fw 视为 wrap。
 显式 fw 规则不会回退。包装后的符号仍可追踪；应在实际目标上检查体积和速度。
+
+13. 单调用者选择和参数优先级
+  ./Engine/clang-module macosx OneCaller Engine/Tests/Forward.c --caller project -fw_times=2 --ir
+  ./Engine/aurora INPUT.ll NEW.ll -fw_times=2 --caller project
+  ./Engine/clang-module macosx Several Engine/Tests/Forward.c --rules Engine/Tests/ForwardProfiles.rules --ir
+
+--caller 与 --only、--rules、源码自动选择互斥。它只选一个完整名称，允许生成内部转发函数；
+--only 永不生成此类函数。Swift 的 swift-module 同样支持在源文件参数后写 -fw_times=2 --caller 完整IR符号。
+同一文件多处选择时，用 fw,fw_times=2,fw_prob=100 project 作为一行规则。
+源码自动模式可叠加 AURORA_FUNCTION(fw) AURORA_FUNCTION(fw_times=2) AURORA_FUNCTION(fw_prob=100)。
+这些局部参数是 Aurora 扩展，不能独立启用 fw。两种方式都按字段覆盖命令行默认值；
+未设置的字段沿用命令行值或内置值，不能从上一个函数继承。显式选择不读取源码正向参数，但仍遵守否定标记。
+局部参数重复、越界、缺少 fw 或选中不合格调用均中止构建。优化后没有普通调用时，带局部参数的 fw 不回退到 wrap。

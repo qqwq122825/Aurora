@@ -22,12 +22,14 @@ if [[ -n ${AURORA_HIKARI_METHODS:-} ]]; then
 fi
 case ${AURORA_MODE:-plain} in
     plain) args+=(--plain);;
+    caller) [[ -n ${AURORA_FUNCTION:-} ]] || fail 'set AURORA_FUNCTION'
+            args+=(--caller "$AURORA_FUNCTION");;
     only) [[ -n ${AURORA_FUNCTION:-} ]] || fail 'set AURORA_FUNCTION'
           args+=(--only "$AURORA_FUNCTION");;
     rules) [[ -f ${AURORA_RULES:-} ]] || fail 'set AURORA_RULES'
            args+=(--rules "$AURORA_RULES");;
     annotations) ;;
-    *) fail 'AURORA_MODE must be plain, only, rules or annotations';;
+    *) fail 'AURORA_MODE must be plain, only, caller, rules or annotations';;
 esac
 # The compiler plugin runs on the build host even when targeting iOS.
 unset SDKROOT MACOSX_DEPLOYMENT_TARGET IPHONEOS_DEPLOYMENT_TARGET AURORA_PLUGIN

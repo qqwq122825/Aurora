@@ -4,13 +4,13 @@ set -euo pipefail
 export TOOLCHAINS=com.apple.dt.toolchain.XcodeDefault
 root=$(cd "$(dirname "$0")" && pwd -P)
 usage() {
-    echo 'usage: Engine/clang-module SDK NEW_DIRECTORY FILE.{c,cc,cpp,cxx,m,mm} [--only SYMBOL | --rules FILE | --plain] [--hikari-methods STEPS] [-fw_times=1..4] [-fw_prob=0..100] [--ir] [--target ARCH MIN_OS]' >&2
+    echo 'usage: Engine/clang-module SDK NEW_DIRECTORY FILE.{c,cc,cpp,cxx,m,mm} [--caller SYMBOL | --only SYMBOL | --rules FILE | --plain] [--hikari-methods STEPS] [-fw_times=1..4] [-fw_prob=0..100] [--ir] [--target ARCH MIN_OS]' >&2
     exit 2
 }
 [[ $# -ge 3 ]] || usage
 sdk=$1; out=$2; src=$3; shift 3
 ir=no; selection=annotation; arch=; minOS=; legacy=
-unset AURORA_ONLY AURORA_SYMBOLS AURORA_RULES_FILE
+unset AURORA_CALLER AURORA_ONLY AURORA_SYMBOLS AURORA_RULES_FILE
 while [[ $# -gt 0 ]]; do
     case $1 in
         -fw_times=*)
@@ -36,6 +36,9 @@ while [[ $# -gt 0 ]]; do
             file=$2
             [[ $file == /* ]] || file="$PWD/$file"
             export AURORA_RULES_FILE="$file"; selection=rules; shift 2;;
+        --caller)
+            [[ $selection == annotation && -n ${2:-} && $2 != *$'\n'* ]] || usage
+            export AURORA_CALLER=$2; selection=caller; shift 2;;
         --only)
             [[ $selection == annotation && -n ${2:-} && $2 != *$'\n'* ]] || usage
             export AURORA_ONLY=$2; selection=only; shift 2;;

@@ -22,6 +22,7 @@ Debug 使用 Apple Clang，不依赖 Homebrew LLVM。Release 需要完整 Xcode 
 | --- | --- |
 | plain | 使用 Apple Clang，不加载插件。未设置模式时也走这条路径。 |
 | only | 只选择 `AURORA_FUNCTION` 指定的一个完整名称。例：`marked_curve`。 |
+| caller | 只包装 `AURORA_FUNCTION` 的直接数值叶调用。允许新增内部函数。示例：规则匹配 `Forward.c` 时指定 `project`，可设 `AURORA_FW_TIMES = 2`。默认的 `Curve.c` 不含可包装的调用。 |
 | rules | 读取 `AURORA_RULES` 所指的[规则文件](../Engine/Tests/Curve.rules)，一行一个函数。 |
 | annotations | 仅使用源文件中的显式标记。 |
 
