@@ -1,4 +1,4 @@
-// Aurora 0.10.0: bounded numeric pipelines and local integer arithmetic edits.
+// Aurora 0.11.0: bounded numeric pipelines and local integer arithmetic edits.
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -418,6 +418,11 @@ unsigned restoreSSA(Function &F) {
   return Slots.size();
 }
 
+bool isMethodLabel(StringRef Name) {
+  return (Name.starts_with("+[") || Name.starts_with("-[")) &&
+         Name.ends_with("]") && Name.contains(' ');
+}
+
 // Keep public linkage, metadata and the calling convention on the original
 // entry point. No indirection or runtime lookup is required.
 bool canWrap(Function &F) {
@@ -426,10 +431,21 @@ bool canWrap(Function &F) {
       (F.getCallingConv() != CallingConv::C &&
        F.getCallingConv() != CallingConv::Swift))
     return false;
-  for (Argument &A : F.args())
+  // Clang supplies self and _cmd on an Objective-C method. Only accept
+  // unused receiver/selector slots on a local numeric method; forward both.
+  StringRef Label = F.getName();
+  bool Method = F.hasInternalLinkage() && F.getCallingConv() == CallingConv::C &&
+                Label.consume_front("\1") && isMethodLabel(Label) &&
+                F.arg_size() >= 2 && F.getArg(0)->getType()->isPointerTy() &&
+                F.getArg(1)->getType()->isPointerTy() &&
+                F.getArg(0)->use_empty() && F.getArg(1)->use_empty();
+  for (Argument &A : F.args()) {
+    if (Method && A.getArgNo() < 2)
+      continue;
     if (!numeric(A.getType()) &&
         !(A.hasAttribute(Attribute::SwiftSelf) && A.use_empty()))
       return false;
+  }
   return true;
 }
 
@@ -460,10 +476,6 @@ void wrap(Function &F) {
 // Apple IR prefixes Objective-C method labels with an assembler-name
 // sentinel. Accept the exact printable method spelling, never a selector
 // substring. A collision between two spellings is not a unique selection.
-bool isMethodLabel(StringRef Name) {
-  return (Name.starts_with("+[") || Name.starts_with("-[")) &&
-         Name.ends_with("]") && Name.contains(' ');
-}
 Function *lookupTarget(Module &M, StringRef Name) {
   auto *Exact = M.getFunction(Name);
   if (!isMethodLabel(Name))
@@ -837,7 +849,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
 };
 } // namespace
 extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
-  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.10.0", [](PassBuilder &P) {
+  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.11.0", [](PassBuilder &P) {
             // Do not change an ordinary compilation just because the plugin
             // was loaded. The driver opts in only for this compiler process.
             if (const auto *A = std::getenv("AURORA_CLANG_ANNOTATIONS");

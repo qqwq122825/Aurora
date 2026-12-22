@@ -36,7 +36,7 @@ Debug 使用 Apple Clang，不依赖 Homebrew LLVM。Release 需要完整 Xcode 
    启用按架构运行，源文件保留在 Compile Sources，勿另加一条重复的编译命令。
 3. 脚本内容为 `exec "$SRCROOT/Aurora/Engine/xcode-rule"`。输入列表加入
    `$(SRCROOT)/Aurora/Engine/` 下的 `xcode-rule`、`clang-module`、`aurora`、
-   `Aurora.cpp`、`AuroraMarkers.h`，以及实际使用的配置、规则文件和项目头文件。
+   `Aurora.cpp`、`AuroraMarkers.h`、`hikari-methods.py`，以及实际使用的配置、规则文件和项目头文件。
    这使 Xcode 能在代码或规则变化时触发重建。规则文件使用绝对路径，可由 `$(SRCROOT)` 展开。
 4. 唯一输出填写 `$(DERIVED_FILE_DIR)/Aurora/$(CURRENT_ARCH)/$(INPUT_FILE_BASE).o`。
    在目标 Build Settings 按配置设置上表中的选择项，先用 plain 对照，再切换 only。
@@ -55,3 +55,14 @@ Debug 使用 Apple Clang，不依赖 Homebrew LLVM。Release 需要完整 Xcode 
 在原版样例上运行 `./Aurora.command --xcode`。测试在临时副本中构建 Debug 和 Release，
 检查增量构建、排除规则、改动规则后重编、其他静态库成员的字节一致性和切回原配置。
 客户端在 Mac 和已启动的 iOS 模拟器上运行；模拟器未启动时只链接。iPhoneOS 只编译和链接。
+
+## 带旧式 Hikari 标记的 Objective-C 文件
+
+只对含有旧式标记的 .m 或 .mm 文件启用。将 Build Rule 的匹配模式指定为该文件，
+再为目标设置 `AURORA_HIKARI_METHODS`，例如 `sub,split,fla,fw,nosub,nosplit`。
+清单中的名称在整个源文件内保留给编译指令，请勿填入实际的外部业务函数。
+Debug 用 plain 时同样要设置该清单，从而不依赖外部标记实现。
+Release 可用 only 加完整方法名，也可用 annotations 或 rules。
+示例目标默认只匹配 Curve.c，不要直接给该 C 文件设置 Objective-C 专用选项。
+`./Aurora.command --xcode` 会在临时副本中切换到 [LegacyMethods.m](../Engine/Tests/LegacyMethods.m)，
+以 Debug 和 Release 分别构建并运行独立客户端。

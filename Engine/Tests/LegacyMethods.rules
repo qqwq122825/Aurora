@@ -1,0 +1,2 @@
+# Select just one method and honor nosplit.
+sub +[LegacySensor offset:]

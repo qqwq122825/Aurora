@@ -1,4 +1,4 @@
-# Aurora 0.10.0
+# Aurora 0.11.0
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -13,6 +13,7 @@ Aurora 是独立实现，兼容 [Hikari 的部分函数标记](https://github.co
 ./Aurora.command                     # 编译并运行 Swift 示例
 ./Aurora.command --simd              # Swift SIMD、C 向量与范围检查
 ./Aurora.command --clang             # C、C++、Objective-C 回归
+./Aurora.command --hikari-methods    # 旧式 Objective-C 标记回归
 ./Aurora.command --xcode             # Xcode 静态库与独立客户端回归
 ./Aurora.command --audit SingleFunctionAudit
 ```
@@ -66,3 +67,18 @@ C 示例：
 源码中的否定标记对 `--only`、符号列表和 `--rules` 同样生效。例如 `nofla` 也会禁止 `ssa`，而 `nosub` 不影响其他步骤。如果任一显式规则冲突，整次构建失败，不输出部分结果。
 
 支持范围、逐函数规则、Objective-C 标记和 XCFramework 导出见[先读我](先读我.txt)。
+
+## 直接编译带 Hikari 旧式声明的 Objective-C 文件
+
+[旧式样例](Engine/Tests/LegacyMethods.m) 使用外部声明和方法内的直接调用，不需要引入 Aurora 头文件。
+在驱动参数中逐个指定哪些名字是编译标记，未列出的函数调用保留。以下命令只选择一个方法：
+
+```sh
+./Engine/clang-module macosx LegacyOne Engine/Tests/LegacyMethods.m \
+  --hikari-methods sub,split,fla,fw,nosub,nosplit \
+  --only '+[LegacySensor level:]' --ir
+```
+
+这里的标记清单是对文件中保留名称的声明，不是要应用到每个函数的步骤。
+去掉 `--only` 后按各方法的标记选择。仅当这些名字确实是编译指令时使用此选项；
+不能用它区分签名完全相同的外部业务函数。更多限制见[先读我第 11 节](先读我.txt)。

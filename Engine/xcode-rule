@@ -17,6 +17,9 @@ case ${PLATFORM_NAME:-} in
 esac
 [[ -z ${OTHER_INPUT_FILE_FLAGS:-} ]] || fail 'per-file flags are not supported'
 args=(--target "$CURRENT_ARCH" "$min")
+if [[ -n ${AURORA_HIKARI_METHODS:-} ]]; then
+    args+=(--hikari-methods "$AURORA_HIKARI_METHODS")
+fi
 case ${AURORA_MODE:-plain} in
     plain) args+=(--plain);;
     only) [[ -n ${AURORA_FUNCTION:-} ]] || fail 'set AURORA_FUNCTION'

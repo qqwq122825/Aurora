@@ -1,9 +1,9 @@
 #!/bin/bash
 set -euo pipefail
-version=0.10.0
+version=0.11.0
 if [[ ${1:-} == --version ]]; then echo "aurora-swift-check $version"; exit 0; fi
-if [[ ${1:-} != --export && ${1:-} != --audit && $# -gt 1 ]]; then echo 'usage: Aurora.command [--version | --make-toolchain | --build-only | --plain | --numeric | --simd | --buffers | --clang | --xcode | --audit NEW_DIRECTORY | --export NEW_DIRECTORY]' >&2; exit 2; fi
-case ${1:-} in ''|--make-toolchain|--build-only|--plain|--numeric|--simd|--buffers|--clang|--xcode|--audit|--export) ;; *) echo 'Unknown option' >&2; exit 2;; esac
+if [[ ${1:-} != --export && ${1:-} != --audit && $# -gt 1 ]]; then echo 'usage: Aurora.command [--version | --make-toolchain | --build-only | --plain | --numeric | --simd | --buffers | --clang | --hikari-methods | --xcode | --audit NEW_DIRECTORY | --export NEW_DIRECTORY]' >&2; exit 2; fi
+case ${1:-} in ''|--make-toolchain|--build-only|--plain|--numeric|--simd|--buffers|--clang|--hikari-methods|--xcode|--audit|--export) ;; *) echo 'Unknown option' >&2; exit 2;; esac
 bin=$(cd "$(dirname "$0")" && pwd -P)
 root=$bin
 if [[ "$(basename "$0")" == aurora-swift-check ]]; then root="$bin/../aurora"; fi
@@ -15,6 +15,9 @@ if [[ ${1:-} == --audit ]]; then
 fi
 if [[ ${1:-} == --xcode ]]; then
     exec python3 "$root/Engine/verify-xcode.py"
+fi
+if [[ ${1:-} == --hikari-methods ]]; then
+    exec "$root/Engine/verify-methods.command"
 fi
 if [[ ${1:-} == --clang ]]; then
     exec "$root/Engine/verify-clang.command"
@@ -41,7 +44,7 @@ fi
 "$swift" --version
 if [[ ${1:-} == --make-toolchain ]]; then
     [[ "$root" == "$bin" ]] || { echo '请从原始解压目录生成。' >&2; exit 2; }
-    dest="$root/AuroraSwift10.xctoolchain"
+    dest="$root/AuroraSwift11.xctoolchain"
     if [[ -e "$dest" || -L "$dest" ]]; then echo "目标已存在，未覆盖：$dest" >&2; exit 3; fi
     usr=$(cd "$(dirname "$swift")/.." && pwd -P)
     [[ -x "$usr/bin/clang" && -d "$usr/lib" ]] || { echo '找不到完整 Apple 工具链。' >&2; exit 4; }

@@ -40,6 +40,41 @@ def simulator():
                  if '.iOS-' in k for d in devices if d['state'] == 'Booted'), None)
 
 
+def legacy_consumer(src, tmp):
+    # Redirect the rule only in the isolated copy, not in the sample on disk.
+    project = src / 'Xcode/AuroraSample.xcodeproj'
+    pbx = project / 'project.pbxproj'
+    text = pbx.read_text().replace('*/Curve.c', '*/LegacyMethods.m')
+    pbx.write_text(text.replace('Sensor.m', 'LegacyMethods.m'))
+    template = src / 'Engine/Tests/LegacyMethods.m'
+    before = template.read_bytes()
+    for config in ('Debug', 'Release'):
+        args = ['xcodebuild', '-project', project, '-target', 'AuroraSample',
+                '-sdk', 'macosx', '-configuration', config, 'ARCHS=' + HOST,
+                'SYMROOT=' + str(tmp / 'Legacy Products'),
+                'OBJROOT=' + str(tmp / 'Legacy Objects'),
+                'CODE_SIGNING_ALLOWED=NO', 'AURORA_FUNCTION=+[LegacySensor level:]',
+                'AURORA_HIKARI_METHODS=sub,split,fla,fw,nosub,nosplit']
+        if os.environ.get('LLVM_ROOT'):
+            args.append('LLVM_ROOT=' + os.environ['LLVM_ROOT'])
+        log = command(*args, 'build')
+        require('hikari-methods: calls=9 flags=6' in log, log[-2000:])
+        events = [line for line in log.splitlines() if line.startswith('Aurora ') and ' source=' in line]
+        if config == 'Debug':
+            require(not events, 'Debug should not enable a pass')
+        else:
+            require(len(events) == 1 and '+[LegacySensor level:]' in events[0]
+                    and events[0].endswith('source=only'), str(events))
+        lib = tmp / 'Legacy Products' / config / 'libAuroraSample.a'
+        exe = tmp / ('legacy-' + config)
+        command('xcrun', '--sdk', 'macosx', 'clang', '-target', HOST + '-apple-macosx13.0',
+                src / 'Engine/Tests/LegacyClient.c', lib, '-lobjc', '-lc++', '-o', exe)
+        result = command(exe)
+        require('legacy inputs=65536 mismatch=0 ordinaryCalls=65536' in result, result)
+        require(template.read_bytes() == before, 'legacy source changed')
+        print('xcode: legacy ' + config + ' ' + result.strip())
+
+
 def check(tmp):
     src = tmp / 'Local Checkout'
     engine = src / 'Engine'
@@ -144,6 +179,7 @@ def check(tmp):
         restored = build('only', expect=('marked_curve',))
         require(restored == single, 'switching back failed to reproduce the original objects')
         print('xcode: ruleDependency=ok otherMembers=2/2 restored=3/3')
+    legacy_consumer(src, tmp)
     print('xcode: PASS macosx=run simulator=' + ('run' if udid else 'link') + ' iphoneos=link')
 
 

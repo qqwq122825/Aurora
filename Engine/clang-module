@@ -4,15 +4,18 @@ set -euo pipefail
 export TOOLCHAINS=com.apple.dt.toolchain.XcodeDefault
 root=$(cd "$(dirname "$0")" && pwd -P)
 usage() {
-    echo 'usage: Engine/clang-module SDK NEW_DIRECTORY FILE.{c,cc,cpp,cxx,m,mm} [--only SYMBOL | --rules FILE | --plain] [--ir] [--target ARCH MIN_OS]' >&2
+    echo 'usage: Engine/clang-module SDK NEW_DIRECTORY FILE.{c,cc,cpp,cxx,m,mm} [--only SYMBOL | --rules FILE | --plain] [--hikari-methods STEPS] [--ir] [--target ARCH MIN_OS]' >&2
     exit 2
 }
 [[ $# -ge 3 ]] || usage
 sdk=$1; out=$2; src=$3; shift 3
-ir=no; selection=annotation; arch=; minOS=
+ir=no; selection=annotation; arch=; minOS=; legacy=
 unset AURORA_ONLY AURORA_SYMBOLS AURORA_RULES_FILE
 while [[ $# -gt 0 ]]; do
     case $1 in
+        --hikari-methods)
+            [[ -z $legacy && -n ${2:-} ]] || usage
+            legacy=$2; shift 2;;
         --target)
             [[ -z $arch && $# -ge 3 ]] || usage
             [[ $2 == arm64 || $2 == x86_64 ]] || usage
@@ -53,9 +56,16 @@ sys=$(xcrun --sdk "$sdk" --show-sdk-path)
 flags=(-target "$target" -isysroot "$sys" -O2)
 work=$(mktemp -d "$(dirname "$out")/.aurora-clang.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
+prepare_methods() {
+    [[ -n $legacy ]] || return 0
+    python3 "$root/hikari-methods.py" "$src" "$work" "$legacy" "$selection" "$1" \
+        "${flags[@]}" "$dialect" -I "$root"
+    flags+=(-ivfsoverlay "$work/methods.json")
+}
 if [[ $selection == plain ]]; then
     [[ $ir == no ]] || usage
     if [[ ${CONFIGURATION:-} == Debug ]]; then flags+=(-O0 -g); fi
+    prepare_methods "$(xcrun --sdk "$sdk" --find "$tool")"
     xcrun --sdk "$sdk" "$tool" "${flags[@]}" "$dialect" -I "$root" -c "$src" -o "$work/Module.o"
     test -s "$work/Module.o"
     mkdir "$out"
@@ -66,6 +76,8 @@ llvm=${LLVM_ROOT:-/opt/homebrew/opt/llvm@21}
 [[ -x "$llvm/bin/llvm-config" && "$("$llvm/bin/llvm-config" --version)" == 21.* ]] || {
     echo 'LLVM_ROOT 必须指向 LLVM 21。' >&2; exit 2; }
 compiler="$llvm/bin/$tool"
+backend_flags=("${flags[@]}")
+prepare_methods "$compiler"
 plugin=${AURORA_PLUGIN:-}
 if [[ -z $plugin ]]; then
     plugin="$work/Aurora.bundle"
@@ -84,7 +96,7 @@ grep -q "^Aurora .* source=${selection}$" "$work/Aurora.log" || {
     echo '未观察到编译期变换，未发布目标文件。' >&2; exit 1; }
 if [[ $ir == yes ]]; then
     "$llvm/bin/opt" -passes=verify -disable-output "$work/Module.ll"
-    "$llvm/bin/clang" "${flags[@]}" -Xclang -disable-llvm-passes -x ir -c "$work/Module.ll" -o "$work/Module.o"
+    "$llvm/bin/clang" "${backend_flags[@]}" -Xclang -disable-llvm-passes -x ir -c "$work/Module.ll" -o "$work/Module.o"
 fi
 test -s "$work/Module.o"
 mkdir "$out"
