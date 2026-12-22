@@ -4,15 +4,23 @@ set -euo pipefail
 export TOOLCHAINS=com.apple.dt.toolchain.XcodeDefault
 root=$(cd "$(dirname "$0")" && pwd -P)
 usage() {
-    echo 'usage: Engine/clang-module SDK NEW_DIRECTORY FILE.{c,cc,cpp,cxx,m,mm} [--only SYMBOL | --rules FILE] [--ir]' >&2
+    echo 'usage: Engine/clang-module SDK NEW_DIRECTORY FILE.{c,cc,cpp,cxx,m,mm} [--only SYMBOL | --rules FILE | --plain] [--ir] [--target ARCH MIN_OS]' >&2
     exit 2
 }
 [[ $# -ge 3 ]] || usage
 sdk=$1; out=$2; src=$3; shift 3
-ir=no; selection=annotation
+ir=no; selection=annotation; arch=; minOS=
 unset AURORA_ONLY AURORA_SYMBOLS AURORA_RULES_FILE
 while [[ $# -gt 0 ]]; do
     case $1 in
+        --target)
+            [[ -z $arch && $# -ge 3 ]] || usage
+            [[ $2 == arm64 || $2 == x86_64 ]] || usage
+            [[ $3 =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || usage
+            arch=$2; minOS=$3; shift 3;;
+        --plain)
+            [[ $selection == annotation ]] || usage
+            selection=plain; shift;;
         --ir) [[ $ir == no ]] || usage; ir=yes; shift;;
         --rules)
             [[ $selection == annotation && -f ${2:-} && -r ${2:-} ]] || usage
@@ -29,24 +37,35 @@ done
 [[ $out == /* ]] || out="$PWD/$out"
 [[ $src == /* ]] || src="$PWD/$src"
 [[ ! -e $out && ! -L $out ]] || { echo "输出已存在：$out" >&2; exit 3; }
-arch=$(uname -m)
 case "$sdk" in
-    macosx) target="$arch-apple-macosx13.0";;
-    iphonesimulator) target="$arch-apple-ios16.0-simulator";;
-    iphoneos) target=arm64-apple-ios16.0;;
+    macosx) target="${arch:-$(uname -m)}-apple-macosx${minOS:-13.0}";;
+    iphonesimulator) target="${arch:-$(uname -m)}-apple-ios${minOS:-16.0}-simulator";;
+    iphoneos) [[ ${arch:-arm64} == arm64 ]] || usage
+              target="arm64-apple-ios${minOS:-16.0}";;
     *) usage;;
 esac
-llvm=${LLVM_ROOT:-/opt/homebrew/opt/llvm@21}
-[[ -x "$llvm/bin/llvm-config" && "$("$llvm/bin/llvm-config" --version)" == 21.* ]] || {
-    echo 'LLVM_ROOT 必须指向 LLVM 21。' >&2; exit 2; }
 case "$src" in
-    *.c|*.m) compiler="$llvm/bin/clang"; dialect=-std=c17;;
-    *.cc|*.cpp|*.cxx|*.mm) compiler="$llvm/bin/clang++"; dialect=-std=c++17;;
+    *.c|*.m) tool=clang; dialect=-std=c17;;
+    *.cc|*.cpp|*.cxx|*.mm) tool=clang++; dialect=-std=c++17;;
     *) usage;;
 esac
 sys=$(xcrun --sdk "$sdk" --show-sdk-path)
+flags=(-target "$target" -isysroot "$sys" -O2)
 work=$(mktemp -d "$(dirname "$out")/.aurora-clang.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
+if [[ $selection == plain ]]; then
+    [[ $ir == no ]] || usage
+    if [[ ${CONFIGURATION:-} == Debug ]]; then flags+=(-O0 -g); fi
+    xcrun --sdk "$sdk" "$tool" "${flags[@]}" "$dialect" -I "$root" -c "$src" -o "$work/Module.o"
+    test -s "$work/Module.o"
+    mkdir "$out"
+    mv "$work/Module.o" "$out/"
+    exit 0
+fi
+llvm=${LLVM_ROOT:-/opt/homebrew/opt/llvm@21}
+[[ -x "$llvm/bin/llvm-config" && "$("$llvm/bin/llvm-config" --version)" == 21.* ]] || {
+    echo 'LLVM_ROOT 必须指向 LLVM 21。' >&2; exit 2; }
+compiler="$llvm/bin/$tool"
 plugin=${AURORA_PLUGIN:-}
 if [[ -z $plugin ]]; then
     plugin="$work/Aurora.bundle"
@@ -55,7 +74,6 @@ fi
 unset AURORA_QUERY AURORA_CLANG_ANNOTATIONS AURORA_ANNOTATIONS
 emit=(-c -o "$work/Module.o")
 if [[ $ir == yes ]]; then emit=(-S -emit-llvm -o "$work/Module.ll"); fi
-flags=(-target "$target" -isysroot "$sys" -O2)
 if ! AURORA_CLANG_ANNOTATIONS=1 "$compiler" "${flags[@]}" "$dialect" -I "$root" \
     -fpass-plugin="$plugin" "${emit[@]}" "$src" 2>"$work/Aurora.log"; then
     cat "$work/Aurora.log" >&2

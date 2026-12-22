@@ -1,4 +1,4 @@
-AURORA   /   Swift + LLVM 21   ·   0.8.1
+AURORA   /   Swift + LLVM 21   ·   0.9.0
 适用于 macOS 的源码预览，独立实现，不是 Hikari 的完整移植版。
 
 01  只处理一个函数（推荐）
@@ -153,6 +153,13 @@ import AuroraScene。不应同时链接示例源码与同名二进制模块。�
 
 08  Xcode 工具链
 直接打开 Package.swift 运行 AuroraCheck 是原生对照，不会启用 Pass。
-「生成工具链.command」只在本目录生成 AuroraSwift08.xctoolchain，复用本机 Xcode。
-可直接执行 ./AuroraSwift08.xctoolchain/usr/bin/aurora-swift-check。
+「生成工具链.command」只在本目录生成 AuroraSwift09.xctoolchain，复用本机 Xcode。
+可直接执行 ./AuroraSwift09.xctoolchain/usr/bin/aurora-swift-check。
 不会安装或切换默认工具链；选中菜单也不会自动处理任意 App。
+
+09  Xcode 原生静态库工程
+打开 Xcode/AuroraSample.xcodeproj。Debug 原生编译，Release 默认只处理 Curve.c 的 marked_curve。
+用 Xcode/Aurora.xcconfig 切换 plain、only、rules 或 annotations；两种配置均保留脚本沙盒。
+执行 ./Aurora.command --xcode 会在临时副本里跑工程构建、增量检查、静态库成员比较和独立客户端。
+这条规则面向独立的 C 系源文件，不接管 Swift 编译或复杂工程的所有编译参数。
+完整接入步骤、输出路径和限制见 Xcode/README.md。

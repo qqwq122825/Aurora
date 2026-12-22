@@ -1,0 +1,57 @@
+# 在 Xcode 中只编译指定的源文件和函数
+
+打开同目录的 `AuroraSample.xcodeproj`，选择 AuroraSample 静态库目标和目标平台，执行 Build。
+普通 Build 通常使用 Debug；要验证单函数模式，切换构建配置到 Release，或从仓库根目录执行：
+
+```sh
+xcodebuild -project Xcode/AuroraSample.xcodeproj -target AuroraSample \
+  -configuration Release -sdk macosx ARCHS="$(uname -m)" build
+```
+
+产物在对应配置的 Products 目录，名为 `libAuroraSample.a`。项目使用自定义 Build Rule，
+不替换 Xcode 的编译器，不需要在系统目录安装文件。保留 User Script Sandboxing。
+Debug 使用 Apple Clang，不依赖 Homebrew LLVM。Release 需要完整 Xcode 和 LLVM 21；
+安装目录不是 `/opt/homebrew/opt/llvm@21` 时，把 `LLVM_ROOT` 设为目标的用户自定义构建设置。
+
+## 选择范围
+
+项目只让 `*/Curve.c` 匹配这条规则，`Pair.cpp` 和 `Sensor.m` 仍使用 Xcode 自带规则。
+在 [Aurora.xcconfig](Aurora.xcconfig) 中修改 Release 设置，或者直接给 xcodebuild 传同名设置。
+
+| AURORA_MODE | 匹配文件的处理方式 |
+| --- | --- |
+| plain | 使用 Apple Clang，不加载插件。未设置模式时也走这条路径。 |
+| only | 只选择 `AURORA_FUNCTION` 指定的一个完整名称。例：`marked_curve`。 |
+| rules | 读取 `AURORA_RULES` 所指的[规则文件](../Engine/Tests/Curve.rules)，一行一个函数。 |
+| annotations | 仅使用源文件中的显式标记。 |
+
+日志应出现 `Aurora rule: Curve.c mode=only` 与 `Aurora marked_curve ... source=only`。
+如果改成 `AURORA_FUNCTION = original_curve`，默认步骤与其 `nosub` 标记冲突，构建应失败。
+这时 Products 中可能保留上一次成功构建的文件，不能把它当作本次的结果。
+
+## 在其他静态库目标中使用
+
+1. 将 Aurora 源码放在工程可访问的位置。下面以 `$(SRCROOT)/Aurora` 为例。
+2. 在目标的 Build Rules 新增自定义脚本规则，匹配唯一文件名，例如 `*/MyCurve.c`。
+   启用按架构运行，源文件保留在 Compile Sources，勿另加一条重复的编译命令。
+3. 脚本内容为 `exec "$SRCROOT/Aurora/Engine/xcode-rule"`。输入列表加入
+   `$(SRCROOT)/Aurora/Engine/` 下的 `xcode-rule`、`clang-module`、`aurora`、
+   `Aurora.cpp`、`AuroraMarkers.h`，以及实际使用的配置、规则文件和项目头文件。
+   这使 Xcode 能在代码或规则变化时触发重建。规则文件使用绝对路径，可由 `$(SRCROOT)` 展开。
+4. 唯一输出填写 `$(DERIVED_FILE_DIR)/Aurora/$(CURRENT_ARCH)/$(INPUT_FILE_BASE).o`。
+   在目标 Build Settings 按配置设置上表中的选择项，先用 plain 对照，再切换 only。
+   Objective-C 方法用完整的 `+[Class method:]` 或 `-[Class method:]`，C++ 用精确的 IR 名称。
+5. 将原生和变换后的静态库分别链接到实际客户端并验证输出。Swift 可以消费这一静态库，
+   但 Swift 源码本身请使用仓库中的 swift-module 或 xcframework。
+
+## 限制和回归
+
+面向能独立编译的 C17、C++17、Objective-C 或 Objective-C++ 文件。Clang 驱动只接收平台、
+架构、最低系统版本和选择配置；匹配文件固定使用引擎头文件目录、SDK 和 -O2
+（plain 的 Debug 使用 -O0 -g）。不自动继承其他搜索路径、宏、ARC、PCH、模块、LTO、
+自定义 SDK 或其他目标选项；有额外单文件参数时拒绝处理。不要直接套用到依赖这些选项的文件。
+同一目标里须保证匹配文件的基本名唯一。验证过的示例为 Apple Silicon、macOS 13+、iOS 16+。
+
+在原版样例上运行 `./Aurora.command --xcode`。测试在临时副本中构建 Debug 和 Release，
+检查增量构建、排除规则、改动规则后重编、其他静态库成员的字节一致性和切回原配置。
+客户端在 Mac 和已启动的 iOS 模拟器上运行；模拟器未启动时只链接。iPhoneOS 只编译和链接。

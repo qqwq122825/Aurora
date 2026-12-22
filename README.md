@@ -1,4 +1,4 @@
-# Aurora 0.8.1
+# Aurora 0.9.0
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -12,10 +12,18 @@ Aurora 是独立实现，兼容 [Hikari 的部分函数标记](https://github.co
 ./Aurora.command --version
 ./Aurora.command                     # 编译并运行 Swift 示例
 ./Aurora.command --clang             # C、C++、Objective-C 回归
+./Aurora.command --xcode             # Xcode 静态库与独立客户端回归
 ./Aurora.command --audit SingleFunctionAudit
 ```
 
 最后一条命令需要 Apple Silicon Mac 和一个尚不存在的输出目录。打开 `SingleFunctionAudit/REPORT.md` 查看静态库、链接后程序和运行结果的对照。直接用 SwiftPM 打开 Package.swift 只会运行原生对照。
+
+## Xcode 工程
+
+打开 [AuroraSample.xcodeproj](Xcode/AuroraSample.xcodeproj)，选择 AuroraSample 静态库目标。
+Debug 使用 Apple Clang；Release 只让 `Curve.c` 走 Aurora，默认只处理 `marked_curve`。
+修改 [Aurora.xcconfig](Xcode/Aurora.xcconfig) 即可切换。其他文件使用 Xcode 的默认编译规则。
+不安装插件、不改系统工具链。参见[接入说明和限制](Xcode/README.md)。
 
 ## 只选一个函数
 

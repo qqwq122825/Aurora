@@ -1,0 +1,37 @@
+#!/bin/bash
+# Opt-in Xcode Build Rule for a single self-contained translation unit.
+set -euo pipefail
+root=$(cd "$(dirname "$0")" && pwd -P)
+fail() { echo "error: Aurora rule: $*" >&2; exit 2; }
+[[ -n ${INPUT_FILE_PATH:-} && -f $INPUT_FILE_PATH && ${SCRIPT_OUTPUT_FILE_COUNT:-0} == 1 ]] ||
+    fail 'expected one Xcode rule input and one object output'
+[[ -n ${DERIVED_FILE_DIR:-} && -n ${CURRENT_ARCH:-} && -n ${INPUT_FILE_BASE:-} ]] ||
+    fail 'missing Xcode build context'
+out="$DERIVED_FILE_DIR/Aurora/$CURRENT_ARCH/$INPUT_FILE_BASE.o"
+[[ ${SCRIPT_OUTPUT_FILE_0:-} == "$out" && ! -L $out && ! -d $out ]] ||
+    fail 'expected $(DERIVED_FILE_DIR)/Aurora/$(CURRENT_ARCH)/$(INPUT_FILE_BASE).o'
+case ${PLATFORM_NAME:-} in
+    macosx) min=${MACOSX_DEPLOYMENT_TARGET:-};;
+    iphoneos|iphonesimulator) min=${IPHONEOS_DEPLOYMENT_TARGET:-};;
+    *) fail 'expected macOS, iOS Simulator or iOS';;
+esac
+[[ -z ${OTHER_INPUT_FILE_FLAGS:-} ]] || fail 'per-file flags are not supported'
+args=(--target "$CURRENT_ARCH" "$min")
+case ${AURORA_MODE:-plain} in
+    plain) args+=(--plain);;
+    only) [[ -n ${AURORA_FUNCTION:-} ]] || fail 'set AURORA_FUNCTION'
+          args+=(--only "$AURORA_FUNCTION");;
+    rules) [[ -f ${AURORA_RULES:-} ]] || fail 'set AURORA_RULES'
+           args+=(--rules "$AURORA_RULES");;
+    annotations) ;;
+    *) fail 'AURORA_MODE must be plain, only, rules or annotations';;
+esac
+# The compiler plugin runs on the build host even when targeting iOS.
+unset SDKROOT MACOSX_DEPLOYMENT_TARGET IPHONEOS_DEPLOYMENT_TARGET AURORA_PLUGIN
+export TOOLCHAINS=com.apple.dt.toolchain.XcodeDefault
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/AuroraRule.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+echo "Aurora rule: $INPUT_FILE_NAME mode=${AURORA_MODE:-plain} sdk=$PLATFORM_NAME arch=$CURRENT_ARCH minimum=$min"
+"$root/clang-module" "$PLATFORM_NAME" "$tmp/compiled" "$INPUT_FILE_PATH" "${args[@]}"
+mkdir -p "$(dirname "$out")"
+mv -f "$tmp/compiled/Module.o" "$out"
