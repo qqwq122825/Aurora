@@ -22,21 +22,24 @@ for sdk in macosx iphonesimulator iphoneos; do
     "$llvm/bin/clang" "${flags[@]}" -std=c17 -I . -S -emit-llvm "$PWD/Tests/Partition.c" -o "$d/plain.ll"
     ./clang-module "$sdk" "$d/plain" Tests/Partition.c --plain
     ./clang-module "$sdk" "$d/single" Tests/Partition.c --only level -mllvm -enable-splitobf -mllvm -split_num=2 --ir
+    ./clang-module "$sdk" "$d/profile" Tests/Partition.c --only level --from-markers --ir
+    grep -q '^Aurora level sub=0 split=3 .*splitNum=3 profile=markers source=only' "$d/profile/Aurora.log"
     ./clang-module "$sdk" "$d/auto" Tests/Partition.c -split_num=4 --ir
     ./clang-module "$sdk" "$d/rules" Tests/Partition.c --rules Tests/Partition.rules --ir
     cmp "$d/auto/Module.ll" "$d/rules/Module.ll"
     grep -q '^Aurora level sub=0 split=2 cases=0 blocks=1->3 wrap=0 .*splitNum=2 source=only' "$d/single/Aurora.log"
     grep -q '^Aurora level .*splitNum=3 source=annotation' "$d/auto/Aurora.log"
     grep -q '^Aurora scaled .*splitNum=1 source=rules' "$d/rules/Aurora.log"
-    python3 - "$d/plain.ll" "$d/single/Module.ll" "$d/rules/Module.ll" <<'PY'
+    python3 - "$d/plain.ll" "$d/single/Module.ll" "$d/rules/Module.ll" "$d/profile/Module.ll" <<'PY'
 from pathlib import Path
 import re, sys
 def bodies(path):
     return {m[1]:m[2] for m in re.finditer(
         r'^define [^\n]*?@([^(]+)\([^\n]*\{\n(.*?)^\}', Path(path).read_text(), re.S|re.M)}
-before, single, mixed = map(bodies, sys.argv[1:])
-assert set(before) == set(single) == set(mixed) == {'level', 'scaled', 'fixed', 'other'}
-for actual, cuts in [(single, {'level':2}), (mixed, {'level':3, 'scaled':1})]:
+before, single, mixed, profile = map(bodies, sys.argv[1:])
+assert set(before) == set(single) == set(profile) == set(mixed) == {'level', 'scaled', 'fixed', 'other'}
+assert profile['level'] == mixed['level']
+for actual, cuts in [(single, {'level':2}), (profile, {'level':3}), (mixed, {'level':3, 'scaled':1})]:
     assert {f for f in before if actual[f] != before[f]} == set(cuts)
     for f, count in cuts.items():
         assert actual[f].count('br label') == count
@@ -45,7 +48,7 @@ for actual, cuts in [(single, {'level':2}), (mixed, {'level':3, 'scaled':1})]:
         assert min(lengths) and max(lengths) - min(lengths) <= 1
         assert sum(lengths) == before[f].count(' = ')
 PY
-    for mode in plain single auto rules; do
+    for mode in plain single profile auto rules; do
         exe="$d/test-$mode"
         xcrun --sdk "$sdk" clang "${flags[@]}" Tests/PartitionClient.c "$d/$mode/Module.o" -o "$exe"
         echo "$sdk $mode linked"
@@ -104,6 +107,19 @@ done
 if ./clang-module macosx "$tmp/bad" Tests/Partition.c --only fixed -enable-splitobf 2>"$tmp/veto"; then exit 1; fi
 grep -q 'negative annotation' "$tmp/veto"
 [[ ! -e "$tmp/bad" ]]
+# Selection is never widened and an override must never replace a profile.
+src="$tmp/macosx/plain.ll"
+./aurora "$src" "$tmp/selected.ll" --from-markers --only level
+./aurora "$src" "$tmp/trailing.ll" --only level --from-markers
+cmp "$tmp/selected.ll" "$tmp/trailing.ll"
+reject --from-markers --annotations
+reject --from-markers --only fixed
+reject --from-markers --only other
+reject --from-markers --only level --from-markers
+reject --from-markers -enable-splitobf --only level
+reject --from-markers -split_num=3 --only level
+reject -mllvm --from-markers --only level
+AURORA_PASSES=sub reject --from-markers --only level
 # Aggregate cap checked on the original blocks, before applying any cuts.
 src="$tmp/limits.ll"
 python3 - "$src" <<'PY'

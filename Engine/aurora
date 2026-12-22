@@ -17,7 +17,7 @@ if [[ $# -eq 2 && $1 == --build ]]; then
     build "$2"
     exit
 fi
-unset AURORA_SIGNATURE AURORA_CALLER AURORA_ONLY AURORA_QUERY AURORA_SYMBOLS AURORA_RULES_FILE AURORA_ANNOTATIONS AURORA_CLANG_ANNOTATIONS
+unset AURORA_FROM_MARKERS AURORA_SIGNATURE AURORA_CALLER AURORA_ONLY AURORA_QUERY AURORA_SYMBOLS AURORA_RULES_FILE AURORA_ANNOTATIONS AURORA_CLANG_ANNOTATIONS
 if [[ $# -eq 2 && ( $1 == --list || $1 == --explain || $1 == --before-inline ) ]]; then
     work=$(mktemp -d "${TMPDIR:-/tmp}/aurora.XXXXXXXX")
     trap 'rm -rf "$work"' EXIT
@@ -27,19 +27,23 @@ if [[ $# -eq 2 && ( $1 == --list || $1 == --explain || $1 == --before-inline ) ]
     exit
 fi
 usage() {
-    echo 'usage: Engine/aurora INPUT.ll NEW.ll [-mllvm FLAG | -enable-STEP] [-sub_ops=OP+OP] [-split_num=1..10] [-fw_times=1..4] [-fw_prob=0..100] {SYMBOL [SYMBOL ...] | --rules FILE | --annotations | --caller SYMBOL | --only SYMBOL | --signature TEXT}' >&2; exit 2
+    echo 'usage: Engine/aurora INPUT.ll NEW.ll [--from-markers] [-mllvm FLAG | -enable-STEP] [-sub_ops=OP+OP] [-split_num=1..10] [-fw_times=1..4] [-fw_prob=0..100] {SYMBOL [SYMBOL ...] | --rules FILE | --annotations | --caller SYMBOL | --only SYMBOL | --signature TEXT}' >&2; exit 2
 }
 [[ $# -ge 3 ]] || usage
 src=$1; dst=$2; shift 2
 source "$root/hikari-options.sh"
 while [[ $# -gt 0 ]]; do
     case $1 in
-        -mllvm) [[ $# -gt 1 ]] || usage; hikari_option "$2"; shift 2;;
-        -enable-*|-sub_ops=*|-split_num=*|-fw_times=*|-fw_prob=*) hikari_option "$1"; shift;;
+        -mllvm) [[ $# -gt 1 && $2 != --from-markers ]] || usage; hikari_option "$2"; shift 2;;
+        --from-markers|-enable-*|-sub_ops=*|-split_num=*|-fw_times=*|-fw_prob=*) hikari_option "$1"; shift;;
         *) break;;
     esac
 done
 [[ $# -gt 0 ]] || usage
+if [[ $# == 3 && ( $1 == --only || $1 == --signature ) && $3 == --from-markers ]]; then
+    hikari_option "$3"
+    set -- "$1" "$2"
+fi
 case $1 in
     --only|--signature) hikari_select only;;
     --caller) hikari_select caller;;
@@ -72,5 +76,7 @@ work=$(mktemp -d "$(dirname "$dst")/.aurora.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 plugin=${AURORA_PLUGIN:-}
 if [[ -z $plugin ]]; then plugin="$work/Aurora.bundle"; build "$plugin"; fi
-"$llvm/bin/opt" -load-pass-plugin="$plugin" -passes='verify,aurora,verify' -verify-each -S "$src" -o "$work/module.ll"
+"$llvm/bin/opt" -load-pass-plugin="$plugin" -passes='verify,aurora,verify' -verify-each -S "$src" -o "$work/module.ll" >"$work/transform.log"
+verify_marker_profile "$work/transform.log"
+cat "$work/transform.log"
 ln "$work/module.ll" "$dst"

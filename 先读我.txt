@@ -1,4 +1,4 @@
-AURORA   /   Swift + LLVM 21   ·   0.21.0
+AURORA   /   Swift + LLVM 21   ·   0.22.0
 适用于 macOS 的源码预览，独立实现，不是 Hikari 的完整移植版。
 
 01  只处理一个函数（推荐）
@@ -327,3 +327,11 @@ clang-module 支持 --only、--signature 或一个有效的自动目标；不可
 局部 sub,split 先验证算术替换不改变访存和控制流，再核对分段前后指令和操作数身份、调用顺序及 PHI 来源。
 原有条件分支和 switch 的后继不变。日志 shape=ok 与 partition=ok 是结构核对，不代替运行测试。
 禁止给含读写的函数指定 fla、ssa、wrap。单独指定 sub 不会被替换成 split。没有效果则不发布部分结果。
+
+只读所选函数自己的标记（0.22.0）
+  ./Aurora.command --audit ProfileCheck --source Engine/Tests/Partition.c --only level --from-markers --run-client Engine/Tests/PartitionClient.c
+  ./Aurora.command --review ProfileCheck
+
+--from-markers 必须配合 --only 或 --signature。只应用这个 Clang 定义的标记，否定项优先，其他标记函数不参与。
+未指定该选项时保留原有选择行为。没有有效标记、启用 fw 或 wrap、混入显式步骤或参数覆盖时失败，不会退回默认步骤。
+也可使用 Engine/clang-module 和 Engine/aurora。日志中的 profile=markers source=only 表示已确认目标和参数来源。

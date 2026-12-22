@@ -39,6 +39,8 @@ def options():
     target = p.add_mutually_exclusive_group()
     target.add_argument('--signature', metavar='TEXT', help='exact Swift or C++ signature from --explain')
     target.add_argument('--only', metavar='SYMBOL', help='exact IR name or printable Objective-C method')
+    p.add_argument('--from-markers', action='store_true',
+                   help='apply only the selected Clang definition’s own active annotations')
     p.add_argument('--keep-boundary', action='store_true', help='preserve one directly called Clang definition before optimization')
     p.add_argument('--hikari-methods', metavar='STEPS',
                    help='reserve legacy marker names in one Objective-C or Objective-C++ file')
@@ -68,6 +70,9 @@ def options():
     args.swift = args.source.is_dir() or args.source.suffix == '.swift'
     if not args.source.is_dir() and not args.source.is_file():
         p.error('source not found')
+    if args.from_markers and (args.swift or any(x is not None for x in
+                                                 (args.passes, args.sub_ops, args.split_num))):
+        p.error('--from-markers requires a C-family source without step overrides')
     args.direct_calls = None
     args.legacy = None
     if args.hikari_methods is not None:
@@ -243,6 +248,8 @@ def build_ir(args, build, sdk, run):
     selection = ('--only', args.only)
     if args.signature:
         selection = ('--signature', args.signature)
+    if args.from_markers:
+        selection = ('--from-markers', *selection)
     if args.signature or args.keep_boundary:
         # Use one build of the pass for transformation and independent
         # --explain verification on the identical, unmodified input IR.
@@ -259,7 +266,7 @@ def build_ir(args, build, sdk, run):
         if args.keep_boundary:
             flags.append('-fpass-plugin=' + str(plugin))
             front = {'AURORA_CLANG_ANNOTATIONS': '1', 'AURORA_KEEP_BOUNDARY': 'baseline',
-                     'AURORA_SIGNATURE' if args.signature else 'AURORA_ONLY': selection[1]}
+                     'AURORA_SIGNATURE' if args.signature else 'AURORA_ONLY': selection[-1]}
         compile_clang_ir(args, build, sdk, run, flags, front)
         log = run(HERE/'aurora', build/'Scene.ll', build/'Result.ll',
                   *selection, settings=env)
@@ -280,6 +287,8 @@ def build_ir(args, build, sdk, run):
     require(before.keys() == after.keys(), 'function set changed')
     changed = [name for name in before if before[name] != after[name]]
     require(changed == [args.only], 'unexpected function changes: ' + repr(changed))
+    if args.from_markers:
+        require(' profile=markers source=only' in log, 'missing single marker profile')
     if args.demo:
         require('ssa=1' in log and len(before) > 1, 'unexpected sample pipeline')
     if 'ssa=1' in log:
@@ -334,7 +343,7 @@ def audit(args, out):
     before, after, stats = build_ir(args, build, sdk, run)
     report = dict(schema=1, demo=args.demo, symbol=args.only, signature=args.signature, defined=len(before), changed=[args.only], stats=stats,
                   keep_boundary=args.keep_boundary, direct_calls=args.direct_calls,
-                  hikari_methods=args.legacy,
+                  hikari_methods=args.legacy, from_markers=args.from_markers,
                   target=TARGET, module=args.module, passes=args.passes, sub_ops=args.sub_ops, split_num=args.split_num,
                   ir_sha256={label: sha(defs[args.only].encode()) for label, defs in
                              [('Plain', before), ('Only', after)]},
@@ -404,7 +413,7 @@ def render(out, report):
     plain, only = report['builds'].values()
     comparison = report['comparison']
     heading = '相同' if comparison['archive']['target_equal'] else '不同'
-    md = ['# Aurora 0.21.0 · 单函数静态对照', '',
+    md = ['# Aurora 0.22.0 · 单函数静态对照', '',
           f'**静态库中目标符号的指令字节{heading}。** 统一使用同一份优化后的 IR 和同一后端。',
           f'共 {report["defined"]} 个原始函数定义，只有指定函数的 IR 发生变化，未增删函数。', '',
           '~~~text', *([report['signature']] if report['signature'] else []), report['symbol'], report['stats'].strip(), '~~~', '',
@@ -419,6 +428,8 @@ def render(out, report):
             md.append('|%s|%s|%d|%d|%d|%d|%d|%d|' % (title, kind, m['instructions'], m['bytes'],
                       m['branches'], m['conditional'], m['backward'], m['indirect']))
     md += ['', '## 对照与限制', '', '- 以 __text 的末地址为上限，不计入相邻的链接器桩。']
+    if report['from_markers']:
+        md.append('- 仅采用所选定义的有效源码标记和局部参数，否定标记优先。没有套用默认步骤。')
     if report['hikari_methods']:
         legacy = report['hikari_methods']
         md += [f'- Hikari 旧式方法标记：两组统一解析 {legacy["calls"]} 处调用，清单为 ' +

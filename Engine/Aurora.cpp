@@ -1,4 +1,4 @@
-// Aurora 0.21.0: bounded numeric pipelines and local integer arithmetic edits.
+// Aurora 0.22.0: bounded numeric pipelines and local integer arithmetic edits.
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -931,25 +931,31 @@ bool validatePlan(Module &M, Plan &P, const SourceFlags &Flags) {
 
 // Explicit selectors prepopulate Flags with exactly the requested functions.
 // Do not inspect or consume method markers from any other function.
-bool readAnnotations(Module &M, SourceMap &Flags, bool Automatic,
-                     bool Query = false) {
+enum class AnnotationMode { Automatic, Selected, Explicit, Query };
+
+bool readAnnotations(Module &M, SourceMap &Flags, AnnotationMode Mode) {
+  // Reading a profile and scanning every definition are independent choices.
+  // Selected reads settings only for the exact target pre-seeded in Flags.
+  const bool Automatic = Mode == AnnotationMode::Automatic;
+  const bool Query = Mode == AnnotationMode::Query;
+  const bool ReadProfile = Automatic || Mode == AnnotationMode::Selected;
   auto fail = [&](const Twine &Message) {
     M.getContext().emitError(Twine("Aurora annotations: ") + Message);
     return false;
   };
   auto collect = [&](Function *Fn, StringRef Name) -> bool {
     bool Strict = Name.consume_front("aurora:");
-    // Only prefixed parameters are ours. Explicit selection ignores positive
-    // source settings. It still respects every source veto below.
+    // Only prefixed parameters are ours. Ordinary explicit selection ignores
+    // source settings; --from-markers reads them. Both honor all vetoes.
     if (Strict && Name.consume_front("sub_ops=")) {
-      if (!Automatic || Query)
+      if (!ReadProfile)
         return true;
       if (!Fn || Fn->isDeclaration() || !readSubOps(Name, Flags[Fn].SubFilter))
         return fail("invalid or duplicate sub_ops");
       return true;
     }
     if (Strict && Name.consume_front("split_num=")) {
-      if (!Automatic || Query)
+      if (!ReadProfile)
         return true;
       if (!Fn || Fn->isDeclaration() ||
           !readSplitCount(Name, Flags[Fn].SplitCount))
@@ -957,7 +963,7 @@ bool readAnnotations(Module &M, SourceMap &Flags, bool Automatic,
       return true;
     }
     if (Strict && ForwardProfile::matches(Name)) {
-      if (!Automatic || Query)
+      if (!ReadProfile)
         return true;
       if (!Fn || Fn->isDeclaration() || !Flags[Fn].Profile.add(Name))
         return fail(Twine("invalid or duplicate fw option: ") + Name);
@@ -1003,7 +1009,7 @@ bool readAnnotations(Module &M, SourceMap &Flags, bool Automatic,
       if (!Record || Record->getNumOperands() < 2)
         return fail("malformed annotation");
       auto *Fn = dyn_cast<Function>(Record->getOperand(0)->stripPointerCasts());
-      if (!Fn || (!Automatic && !Flags.count(Fn)))
+      if (!Fn || (!Automatic && !Query && !Flags.count(Fn)))
         continue; // variables and non-selected functions
       StringRef Name;
       if (!getConstantStringInfo(Record->getOperand(1), Name))
@@ -1016,7 +1022,7 @@ bool readAnnotations(Module &M, SourceMap &Flags, bool Automatic,
   // Method markers are compiler intrinsics with a reserved prefix, never
   // ordinary functions identified merely by their spelling.
   for (auto &F : M) {
-    if (!Automatic && !Flags.count(&F))
+    if (!Automatic && !Query && !Flags.count(&F))
       continue;
     for (auto &I : instructions(F)) {
       auto *II = dyn_cast<IntrinsicInst>(&I);
@@ -1095,7 +1101,7 @@ bool planAnnotations(Module &M, SourceMap &Flags, SmallVectorImpl<Plan> &Work) {
   if (!Work.empty())
     return true;
   M.getContext().emitError(
-      "Aurora annotations: all requested steps were disabled");
+      "Aurora annotations: all requested steps were disabled or no active markers");
   return false;
 }
 
@@ -1188,7 +1194,7 @@ struct KeepBoundaryPass : PassInfoMixin<KeepBoundaryPass> {
         return PreservedAnalyses::all();
     } else {
       SourceMap Flags;
-      if (!readAnnotations(M, Flags, true))
+      if (!readAnnotations(M, Flags, AnnotationMode::Automatic))
         return PreservedAnalyses::all();
       for (auto &Entry : Flags) {
         auto &S = Entry.second;
@@ -1246,7 +1252,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
     if (const char *Mode = std::getenv("AURORA_QUERY")) {
       bool Explain = StringRef(Mode) == "explain";
       SourceMap Vetoes;
-      if (Explain && !readAnnotations(M, Vetoes, true, true))
+      if (Explain && !readAnnotations(M, Vetoes, AnnotationMode::Query))
         return PreservedAnalyses::all();
       for (auto &F : M) {
         if (F.isDeclaration())
@@ -1321,6 +1327,14 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
       M.getContext().emitError("--caller requires exclusive selection");
       return PreservedAnalyses::all();
     }
+    const bool FromMarkers = std::getenv("AURORA_FROM_MARKERS") != nullptr;
+    if (FromMarkers && (!Only || std::getenv("AURORA_PASSES") ||
+                        std::getenv("AURORA_SUB_OPS") || std::getenv("AURORA_SPLIT_NUM") ||
+                        std::getenv("AURORA_FW_TIMES") || std::getenv("AURORA_FW_PROB"))) {
+      M.getContext().emitError(
+          "--from-markers requires one exact target without step overrides");
+      return PreservedAnalyses::all();
+    }
     bool Automatic =
         !Caller && !Only &&
         ((FromClang && !Rules) || std::getenv("AURORA_ANNOTATIONS"));
@@ -1340,10 +1354,19 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
       for (const Plan &P : Work)
         Flags.try_emplace(P.Fn);
     }
-    if (!readAnnotations(M, Flags, Automatic))
+    auto Mode = FromMarkers ? AnnotationMode::Selected
+                : Automatic ? AnnotationMode::Automatic
+                            : AnnotationMode::Explicit;
+    if (!readAnnotations(M, Flags, Mode))
       return PreservedAnalyses::all();
-    if (Automatic && !planAnnotations(M, Flags, Work))
+    if ((Automatic || FromMarkers) && !planAnnotations(M, Flags, Work))
       return PreservedAnalyses::all();
+    if (FromMarkers && (Work.size() != 1 || Work.front().Fn != Only ||
+                        Work.front().Wrap || Work.front().Forward)) {
+      M.getContext().emitError(
+          "--from-markers requires one marked definition without fw or wrap");
+      return PreservedAnalyses::all();
+    }
 
     // A disabled method or a non-target must retain its complete body.
     // Remove marker intrinsics only from selected definitions and before
@@ -1353,7 +1376,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
       for (auto *II : Flags[F].Markers)
         II->eraseFromParent();
     };
-    if (Only) {
+    if (Only && !FromMarkers) {
       consume(Only);
       const char *Explicit = std::getenv("AURORA_PASSES");
       // Preserve successful --only builds. Use split alone for numeric
@@ -1528,6 +1551,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
           << (P.Local ? " scope=local shape=ok" : "")
           << (P.Local && P.Split ? " partition=ok" : "")
           << (P.SSA ? " ssa=1 promoted=" + std::to_string(Promoted) : "")
+          << (FromMarkers ? " profile=markers" : "")
           << (Only        ? " source=only"
               : Caller    ? " source=caller"
               : Automatic ? " source=annotation"
@@ -1542,7 +1566,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
 };
 } // namespace
 extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
-  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.21.0", [](PassBuilder &P) {
+  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.22.0", [](PassBuilder &P) {
             // Do not change an ordinary compilation just because the plugin
             // was loaded. The driver opts in only for this compiler process.
             if (const auto *A = std::getenv("AURORA_CLANG_ANNOTATIONS");

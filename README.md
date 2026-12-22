@@ -1,4 +1,4 @@
-# Aurora 0.21.0
+# Aurora 0.22.0
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -78,6 +78,27 @@ Debug 使用 Apple Clang；Release 只让 `Curve.c` 走 Aurora，默认只处理
 不安装插件、不改系统工具链。参见[接入说明和限制](Xcode/README.md)。
 
 ## 只选一个函数
+
+### 已有标记，只想按其中一个函数的设置编译
+
+使用 `--from-markers` 配合 `--only`（C++ 重载也可用 `--signature`）。这是 Aurora 的选择选项，沿用 [Hikari 函数标记](https://github.com/HikariObfuscator/Hikari/wiki/Functions-Annotations)中已支持的步骤，不需要删除同一文件内其他函数的标记。
+
+```sh
+./Engine/clang-module macosx OneProfile Engine/Tests/Partition.c --only level --from-markers --ir
+./Aurora.command --audit ProfileCheck --source Engine/Tests/Partition.c \
+  --only level --from-markers --run-client Engine/Tests/PartitionClient.c
+./Aurora.command --review ProfileCheck
+```
+
+在 [Partition.c](Engine/Tests/Partition.c) 里，`level` 和 `scaled` 都有标记。这里仅处理 `level`，读取它自己的 `split` 和 `split_num=3`，不额外启用整数替换或平坦化。日志必须出现 `profile=markers source=only`。处理已有 Clang IR 时可用 `./Engine/aurora Input.ll Result.ll --from-markers --only level`。
+
+| 选择方式 | 步骤来自哪里 | 其他有标记的函数 |
+|---|---|---|
+| 只写 `--only` | 既有默认值或显式选项，仍检查否定标记 | 不选 |
+| `--only` 加 `--from-markers` | 所选定义自己的有效标记及局部参数 | 不选 |
+| `clang-module` 不指定目标 | 按各函数的标记自动选择 | 可能同时选中 |
+
+否定标记优先。没有有效标记、参数无对应步骤、需要新增包装函数（`fw` 或 `wrap`），或与手动步骤、参数覆盖混用时均拒绝，不会退回默认组合。支持 C、C++、Objective-C 和 Objective-C++ 的 Clang 标记；不从 Swift 源码推断标记。直接调用可结合 `--keep-boundary`；旧式 Objective-C 伪调用需另加 `--hikari-methods` 声明保留名称。
 
 ### 目标函数被编译器内联了怎么办？
 

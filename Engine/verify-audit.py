@@ -194,7 +194,52 @@ def verify_legacy(tmp):
     print('legacy audit: PASS class=2 instance=1 reference=2 rejected=8')
 
 
+def verify_marker_profiles(tmp):
+    # Keep a second marked overload in the same module. Its invalid local
+    # parameter must not leak into the selected profile.
+    cpp = tmp/'Two overloads.cpp'
+    cpp.write_text((TESTS/'Overloads.cpp').read_text()
+                   .replace('noinline)) unsigned scale', 'noinline, annotate("sub"), '
+                            'annotate("split"), annotate("nosplit"))) unsigned scale')
+                   .replace('noinline)) unsigned long long scale',
+                            'noinline, annotate("aurora:split_num=0"))) unsigned long long scale'))
+    sig = 'Meter::scale(unsigned int, unsigned int)'
+    cases = [
+        ('Partition.c', ['--only', 'level'], 'splitNum=3', 'PartitionClient.c'),
+        ('Products.c', ['--only', 'weighted'], 'subOps=mul+xor', 'ProductClient.c'),
+        (cpp, ['--signature', sig], 'sub=2 split=0 cases=0', 'OverloadClient.cpp'),
+        ('Sensor.m', ['--only', '+[Sensor level:]'], 'sub=2 split=0 cases=0', None),
+        ('BoundaryMarked.c', ['--only', 'weighted', '--keep-boundary'], 'split=0 cases=0',
+         'BoundaryClient.c'),
+    ]
+    for i, (src, options, expected, client) in enumerate(cases):
+        folder = tmp/('markers-' + str(i))
+        link = ['--run-client', TESTS/client] if client else []
+        report = invoke(folder, '--source', TESTS/src, '--from-markers', *options, *link)
+        require(report['from_markers'] and report['changed'] == [report['symbol']] and
+                report['defined'] > 1 and report['stats'].count('profile=markers source=only') == 1
+                and expected in report['stats'], report['stats'])
+        if client:
+            require(report['runtime'] == 'matched' and
+                    'mismatch=0' in report['builds']['Only']['stdout'], 'wrong profile output')
+        if src == 'BoundaryMarked.c':
+            require(report['direct_calls'] == 1, 'lost original call')
+        review_report(folder, report['instruction_review'])
+    reserved = ['--hikari-methods', 'sub,split,fla,fw,nosub,nosplit']
+    for src, options, error in [
+        ('Partition.c', ['--only', 'fixed'], 'no active markers'),
+        ('Partition.c', ['--only', 'other'], 'no active markers'),
+        ('LegacyMethods.m', [*reserved, '--only', '+[LegacySensor offset:]'], 'without fw or wrap'),
+        ('Partition.c', ['--only', 'level', '--split-num', '2'], 'without step overrides'),
+        ('Products.c', ['--only', 'weighted', '--passes', 'sub'], 'without step overrides'),
+        ('Metrics.swift', ['--module', 'Palette', '--only', 'missing'], 'C-family source'),
+    ]:
+        invoke(tmp/'invalid-marker', '--source', TESTS/src, '--from-markers', *options, error=error)
+    print('marker profiles: PASS single=5 linked=4 rejected=6')
+
+
 def verify(tmp):
+    verify_marker_profiles(tmp)
     verify_legacy(tmp)
     test_words()
     source = tmp/'有空格 Partition.c'

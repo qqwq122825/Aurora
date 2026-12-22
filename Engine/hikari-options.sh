@@ -1,9 +1,13 @@
 # Sourced by aurora and clang-module. Never forward arbitrary -mllvm
 # arguments to the host toolchain or enable a whole module implicitly.
 hikari_steps=
+unset AURORA_FROM_MARKERS
 hikari_option() {
     local step=
     case "$1" in
+        --from-markers)
+            [[ -z ${AURORA_FROM_MARKERS+x} ]] || usage
+            export AURORA_FROM_MARKERS=1; return;;
         -enable-subobf) step=sub;;
         -enable-splitobf) step=split;;
         -enable-cffobf) step=fla;;
@@ -27,6 +31,14 @@ hikari_option() {
 }
 
 hikari_select() {
+    if [[ -n ${AURORA_FROM_MARKERS:-} ]]; then
+        [[ $1 == only && -z $hikari_steps && -z ${AURORA_PASSES+x} &&
+            -z ${AURORA_SUB_OPS+x} && -z ${AURORA_SPLIT_NUM+x} &&
+            -z ${AURORA_FW_PROB+x} && -z ${AURORA_FW_TIMES+x} ]] || {
+            echo '--from-markers requires --only or --signature without step overrides.' >&2
+            exit 2
+        }
+    fi
     [[ -n $hikari_steps ]] || return 0
     if [[ $1 == caller && $hikari_steps == fw ]]; then
         # --caller already creates the fw-only plan, never a definition wrapper.
@@ -37,4 +49,14 @@ hikari_select() {
         exit 2
     }
     export AURORA_PASSES=$hikari_steps
+}
+
+# A prebuilt plugin from before this option would silently use --only defaults.
+verify_marker_profile() {
+    [[ -n ${AURORA_FROM_MARKERS:-} ]] || return 0
+    [[ $(grep -c '^Aurora .* source=' "$1") == 1 ]] &&
+        grep -q '^Aurora .* profile=markers source=only$' "$1" || {
+        echo 'Missing single marker profile. Rebuild the Aurora plugin.' >&2
+        exit 1
+    }
 }

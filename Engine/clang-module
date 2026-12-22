@@ -4,7 +4,7 @@ set -euo pipefail
 export TOOLCHAINS=com.apple.dt.toolchain.XcodeDefault
 root=$(cd "$(dirname "$0")" && pwd -P)
 usage() {
-    echo 'usage: Engine/clang-module SDK NEW_DIRECTORY FILE.{c,cc,cpp,cxx,m,mm} [--caller SYMBOL | --only SYMBOL | --signature TEXT | --before-inline | --explain | --rules FILE | --plain] [--keep-boundary] [--hikari-methods STEPS] [-mllvm FLAG | -enable-STEP] [-sub_ops=OP+OP] [-split_num=1..10] [-fw_times=1..4] [-fw_prob=0..100] [--ir] [--target ARCH MIN_OS]' >&2
+    echo 'usage: Engine/clang-module SDK NEW_DIRECTORY FILE.{c,cc,cpp,cxx,m,mm} [--caller SYMBOL | --only SYMBOL | --signature TEXT | --before-inline | --explain | --rules FILE | --plain] [--keep-boundary] [--hikari-methods STEPS] [--from-markers] [-mllvm FLAG | -enable-STEP] [-sub_ops=OP+OP] [-split_num=1..10] [-fw_times=1..4] [-fw_prob=0..100] [--ir] [--target ARCH MIN_OS]' >&2
     exit 2
 }
 [[ $# -ge 3 ]] || usage
@@ -14,8 +14,8 @@ unset AURORA_KEEP_BOUNDARY AURORA_SIGNATURE AURORA_CALLER AURORA_ONLY AURORA_SYM
 source "$root/hikari-options.sh"
 while [[ $# -gt 0 ]]; do
     case $1 in
-        -mllvm) [[ $# -gt 1 ]] || usage; hikari_option "$2"; shift 2;;
-        -enable-*|-sub_ops=*|-split_num=*|-fw_times=*|-fw_prob=*) hikari_option "$1"; shift;;
+        -mllvm) [[ $# -gt 1 && $2 != --from-markers ]] || usage; hikari_option "$2"; shift 2;;
+        --from-markers|-enable-*|-sub_ops=*|-split_num=*|-fw_times=*|-fw_prob=*) hikari_option "$1"; shift;;
         --hikari-methods)
             [[ -z $legacy && -n ${2:-} ]] || usage
             legacy=$2; shift 2;;
@@ -126,6 +126,7 @@ if ! AURORA_CLANG_ANNOTATIONS=1 "$compiler" "${flags[@]}" "$dialect" -I "$root" 
     exit 1
 fi
 cat "$work/Aurora.log"
+verify_marker_profile "$work/Aurora.log"
 if [[ -n ${AURORA_KEEP_BOUNDARY:-} ]]; then
     grep -q '^Aurora boundary .* directCalls=[1-9]' "$work/Aurora.log" || {
         echo '未确认调用边界，未发布目标文件。请重新构建插件。' >&2; exit 1; }
