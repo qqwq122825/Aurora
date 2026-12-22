@@ -1,4 +1,4 @@
-AURORA   /   Swift + LLVM 21   ·   0.13.0
+AURORA   /   Swift + LLVM 21   ·   0.14.0
 适用于 macOS 的源码预览，独立实现，不是 Hikari 的完整移植版。
 
 01  只处理一个函数（推荐）
@@ -26,6 +26,7 @@ Swift 优化可能内联或特化；本例只给目标函数标记 @inline(never
 SSA 不代表机器码不使用栈。函数体积、执行时间都可能增加，不建议全模块开启。
 
 02  Clang 21：C、C++、Objective-C
+  ./Aurora.command --split
   ./Aurora.command --fw
   ./Aurora.command --clang
   ./Engine/clang-module macosx CurveObject Engine/Tests/Curve.c --only marked_curve --ir
@@ -115,7 +116,7 @@ V0.5 的直接符号参数继续可用。
 06  控制范围
 传统符号列表模式（不带 --only）AURORA_PASSES 默认 sub,split,fla,wrap，按固定顺序执行所选项：
   sub    等价替换标量或定长向量整数加、减、与、或、异或，保留有溢出约束的原指令。
-  split  在可拆分基本块的中点拆一次。
+  split  默认在可拆分基本块的中点拆一次；次数设置见第 14 节。
   fla    降低 switch、处理跨块 SSA 值，以状态分派连接分支，支持循环和 PHI。
   ssa    在 fla 基础上重建 SSA；与 fla 不能同时选。
   fw     只包装选中函数内的直接调用。可与 sub 组合；不支持 split、fla、ssa 或 wrap 同用。
@@ -155,8 +156,8 @@ import AuroraScene。不应同时链接示例源码与同名二进制模块。�
 
 08  Xcode 工具链
 直接打开 Package.swift 运行 AuroraCheck 是原生对照，不会启用 Pass。
-「生成工具链.command」只在本目录生成 AuroraSwift13.xctoolchain，复用本机 Xcode。
-可直接执行 ./AuroraSwift13.xctoolchain/usr/bin/aurora-swift-check。
+「生成工具链.command」只在本目录生成 AuroraSwift14.xctoolchain，复用本机 Xcode。
+可直接执行 ./AuroraSwift14.xctoolchain/usr/bin/aurora-swift-check。
 不会安装或切换默认工具链；选中菜单也不会自动处理任意 App。
 
 09  Xcode 原生静态库工程
@@ -230,3 +231,19 @@ fw 适配内部 C 调用约定的数值方法，要求 self 和 _cmd 未参与�
 这些局部参数是 Aurora 扩展，不能独立启用 fw。两种方式都按字段覆盖命令行默认值；
 未设置的字段沿用命令行值或内置值，不能从上一个函数继承。显式选择不读取源码正向参数，但仍遵守否定标记。
 局部参数重复、越界、缺少 fw 或选中不合格调用均中止构建。优化后没有普通调用时，带局部参数的 fw 不回退到 wrap。
+
+14. 有限的基本块拆分与 Hikari 开关
+  ./Aurora.command --split
+  ./Engine/aurora Engine/Tests/Integer.ll Loop.ll -enable-splitobf -split_num=2 --only series
+  ./Engine/clang-module macosx OneLevel Engine/Tests/Partition.c --only level -mllvm -enable-splitobf -mllvm -split_num=2 --ir
+
+驱动把 -enable-subobf、-enable-splitobf、-enable-cffobf 分别解释为 sub、split、fla。
+前三者只和 --only 搭配，按原有固定次序执行，替代默认步骤；-enable-funcwra 只和 --caller 搭配。
+开关不能与 AURORA_PASSES、规则文件、自动标记或全模块模式混用。-mllvm 后只接受已知选项。
+IR 和 Swift 驱动的开关写在选择器前；clang-module 也可以写在选择器后。
+
+-split_num=N 或 AURORA_SPLIT_NUM=N 设置每个原始块的最大切点数。可取十进制 1 到 10，不要重复设置。
+规则 split,split_num=3 level 或自动模式下 AURORA_FUNCTION(split) AURORA_FUNCTION(split_num=3)
+按函数覆盖默认值。显式选择不继承源码正向参数；nosplit 始终优先。
+每段至少保留一条非 PHI、非终结指令，PHI 留在段首，末尾分支和后继 PHI 的前驱由 LLVM 更新。
+超过每函数 256 个新增块时构建失败，不发布部分产物。日志 splitNum 是每块限额，split 是全函数实际切点总数。

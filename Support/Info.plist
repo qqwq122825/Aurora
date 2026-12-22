@@ -4,19 +4,19 @@
 <dict>
 	<key>Aliases</key>
 	<array>
-		<string>aurora-swift-13</string>
+		<string>aurora-swift-14</string>
 	</array>
 	<key>CFBundleIdentifier</key>
-	<string>local.auroraios.toolchain.SwiftPreview13</string>
+	<string>local.auroraios.toolchain.SwiftPreview14</string>
 	<key>CFBundleName</key>
 	<string>Aurora Swift Preview</string>
 	<key>CFBundleVersion</key>
-	<string>0.13.0</string>
+	<string>0.14.0</string>
 	<key>CompatibilityVersion</key>
 	<integer>2</integer>
 	<key>DisplayName</key>
-	<string>Aurora Swift Preview 0.13.0 (LLVM 21)</string>
+	<string>Aurora Swift Preview 0.14.0 (LLVM 21)</string>
 	<key>Version</key>
-	<string>0.13.0</string>
+	<string>0.14.0</string>
 </dict>
 </plist>

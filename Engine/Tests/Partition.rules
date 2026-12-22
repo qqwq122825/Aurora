@@ -1,0 +1,3 @@
+# Independent limits. Both functions keep their original entry and ABI.
+split,split_num=3 level
+split,split_num=1 scaled

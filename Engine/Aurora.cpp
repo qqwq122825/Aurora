@@ -1,4 +1,4 @@
-// Aurora 0.13.0: bounded numeric pipelines and local integer arithmetic edits.
+// Aurora 0.14.0: bounded numeric pipelines and local integer arithmetic edits.
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -346,14 +346,35 @@ unsigned substitute(Function &F, unsigned &VectorSub) {
   return Count;
 }
 
-unsigned splitBlocks(Function &F) {
+// A split count is a maximum per original block, not a recursion depth.
+// Keep PHIs together and at least one non-terminator in every partition.
+constexpr unsigned MaxSplitCount = 10;
+constexpr unsigned MaxNewBlocks = 256;
+
+bool readSplitCount(StringRef Text, std::optional<unsigned> &Count) {
+  unsigned Value;
+  if (Count || Text.empty() || Text.front() == '0' ||
+      Text.getAsInteger(10, Value) || Value < 1 || Value > MaxSplitCount)
+    return false;
+  Count = Value;
+  return true;
+}
+
+std::optional<unsigned> splitBlocks(Function &F, unsigned Limit) {
   SmallVector<Instruction *> Cuts;
   for (BasicBlock &BB : F) {
     auto First = BB.getFirstNonPHIIt();
-    auto N = std::distance(First, BB.getTerminator()->getIterator());
-    if (N >= 2)
-      Cuts.push_back(&*std::next(First, N / 2));
+    unsigned N = std::distance(First, BB.getTerminator()->getIterator());
+    if (N < 2)
+      continue;
+    unsigned Parts = std::min(N, Limit + 1);
+    if (Cuts.size() + Parts - 1 > MaxNewBlocks)
+      return std::nullopt;
+    // The default (Limit=1) retains the original midpoint convention.
+    for (unsigned K = 1; K < Parts; ++K)
+      Cuts.push_back(&*std::next(First, K * N / Parts));
   }
+  // LLVM updates successor PHIs when each original suffix moves.
   for (auto *I : Cuts)
     I->getParent()->splitBasicBlock(I->getIterator(), "aurora.part");
   return Cuts.size();
@@ -626,6 +647,7 @@ struct Plan {
   bool SSA = false;
   bool Forward = false;
   ForwardProfile Profile;
+  std::optional<unsigned> SplitCount;
   ForwardConfig Config;
   SmallVector<CallInst *, 4> Sites;
   bool Sub = false, Split = false, Fla = false, Wrap = false, Local = false;
@@ -646,6 +668,11 @@ bool addPlan(Module &M, SmallVectorImpl<Plan> &Work, StringRef Name,
   SmallVector<StringRef> Steps;
   Options.split(Steps, ',');
   for (auto S : Steps) {
+    if (S.consume_front("split_num=")) {
+      if (!readSplitCount(S, P.SplitCount))
+        return reject("split_num must occur once and be 1..10");
+      continue;
+    }
     if (ForwardProfile::matches(S)) {
       if (!P.Profile.add(S))
         return reject(Twine("invalid or duplicate fw option: ") + S);
@@ -667,6 +694,8 @@ bool addPlan(Module &M, SmallVectorImpl<Plan> &Work, StringRef Name,
       return reject(Twine("unknown or duplicate step: ") + S);
     *Flag = true;
   }
+  if (!P.Split && P.SplitCount)
+    return reject("split_num requires split on the same function");
   if (!P.Forward && !P.Profile.empty())
     return reject("local fw options require fw on the same function");
   if (P.Forward && (P.Wrap || P.SSA || P.Fla || P.Split))
@@ -684,6 +713,7 @@ bool addPlan(Module &M, SmallVectorImpl<Plan> &Work, StringRef Name,
 struct SourceFlags {
   unsigned Enable = 0, Disable = 0;
   ForwardProfile Profile;
+  std::optional<unsigned> SplitCount;
   SmallVector<IntrinsicInst *, 2> Markers;
 };
 using SourceMap = DenseMap<Function *, SourceFlags>;
@@ -731,6 +761,14 @@ bool readAnnotations(Module &M, SourceMap &Flags, bool Automatic,
     bool Strict = Name.consume_front("aurora:");
     // Only prefixed parameters are ours. Explicit selection ignores positive
     // source settings. It still respects every source veto below.
+    if (Strict && Name.consume_front("split_num=")) {
+      if (!Automatic || Query)
+        return true;
+      if (!Fn || Fn->isDeclaration() ||
+          !readSplitCount(Name, Flags[Fn].SplitCount))
+        return fail("split_num must occur once and be 1..10");
+      return true;
+    }
     if (Strict && ForwardProfile::matches(Name)) {
       if (!Automatic || Query)
         return true;
@@ -830,6 +868,11 @@ bool planAnnotations(Module &M, SourceMap &Flags, SmallVectorImpl<Plan> &Work) {
                                ": local fw options require a source fw marker");
       return false;
     }
+    if (It->second.SplitCount && !(It->second.Enable & 2)) {
+      M.getContext().emitError(Twine("Aurora: ") + F.getName() +
+                               ": split_num requires a source split marker");
+      return false;
+    }
     unsigned Active = It->second.Enable & ~It->second.Disable;
     if (!Active)
       continue;
@@ -850,6 +893,8 @@ bool planAnnotations(Module &M, SourceMap &Flags, SmallVectorImpl<Plan> &Work) {
       }
     if (!addPlan(M, Work, F.getName(), Options))
       return false;
+    if (Work.back().Split)
+      Work.back().SplitCount = It->second.SplitCount;
     if (Work.back().Forward)
       Work.back().Profile = Profile;
   }
@@ -1013,6 +1058,17 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
     for (Plan &P : Work)
       if (!validatePlan(M, P, Flags[P.Fn]))
         return PreservedAnalyses::none();
+    if (const char *Text = std::getenv("AURORA_SPLIT_NUM")) {
+      std::optional<unsigned> Default;
+      if (!readSplitCount(Text, Default) ||
+          !llvm::any_of(Work, [](const Plan &P) { return P.Split; })) {
+        M.getContext().emitError("split_num requires a split target and 1..10");
+        return PreservedAnalyses::none();
+      }
+      for (Plan &P : Work)
+        if (P.Split && !P.SplitCount)
+          P.SplitCount = Default;
+    }
     ForwardConfig Defaults;
     if (!readForwardConfig(Defaults)) {
       M.getContext().emitError("fw_times must be 1..4; fw_prob must be 0..100");
@@ -1074,7 +1130,16 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
           ++Forwarded;
         }
       }
-      unsigned Split = P.Split ? splitBlocks(*F) : 0;
+      unsigned Split = 0;
+      if (P.Split) {
+        auto Added = splitBlocks(*F, P.SplitCount.value_or(1));
+        if (!Added) {
+          M.getContext().emitError(Twine("Aurora: ") + F->getName() +
+                                   ": split would exceed 256 new blocks");
+          return PreservedAnalyses::none();
+        }
+        Split = *Added;
+      }
       unsigned Cases = P.Fla ? flatten(*F, AM, Seed) : 0;
       unsigned Promoted = P.SSA ? restoreSSA(*F) : 0;
       if (P.SSA && llvm::any_of(instructions(*F), [](Instruction &I) {
@@ -1104,6 +1169,8 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
       Log << " sub=" << Sub << " split=" << Split << " cases=" << Cases
           << " blocks=" << Before << "->" << After
           << " wrap=" << unsigned(P.Wrap) << " seed=" << Seed;
+      if (P.SplitCount)
+        Log << " splitNum=" << *P.SplitCount;
       if (P.Forward)
         Log << " fwSites=" << Forwarded << "/" << P.Sites.size()
             << " fwTimes=" << P.Config.Times << " fwProb=" << P.Config.Probability;
@@ -1124,7 +1191,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
 };
 } // namespace
 extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
-  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.13.0", [](PassBuilder &P) {
+  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.14.0", [](PassBuilder &P) {
             // Do not change an ordinary compilation just because the plugin
             // was loaded. The driver opts in only for this compiler process.
             if (const auto *A = std::getenv("AURORA_CLANG_ANNOTATIONS");

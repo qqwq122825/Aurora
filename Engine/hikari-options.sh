@@ -1,0 +1,37 @@
+# Sourced by aurora and clang-module. Never forward arbitrary -mllvm
+# arguments to the host toolchain or enable a whole module implicitly.
+hikari_steps=
+hikari_option() {
+    local step=
+    case "$1" in
+        -enable-subobf) step=sub;;
+        -enable-splitobf) step=split;;
+        -enable-cffobf) step=fla;;
+        -enable-funcwra) step=fw;;
+        -split_num=*)
+            [[ -z ${AURORA_SPLIT_NUM+x} && ${1#*=} =~ ^([1-9]|10)$ ]] || usage
+            export AURORA_SPLIT_NUM=${1#*=}; return;;
+        -fw_times=*)
+            [[ -z ${AURORA_FW_TIMES+x} && ${1#*=} =~ ^[1-4]$ ]] || usage
+            export AURORA_FW_TIMES=${1#*=}; return;;
+        -fw_prob=*)
+            [[ -z ${AURORA_FW_PROB+x} && ${1#*=} =~ ^([0-9]|[1-9][0-9]|100)$ ]] || usage
+            export AURORA_FW_PROB=${1#*=}; return;;
+        *) usage;;
+    esac
+    [[ -z ${AURORA_PASSES+x} && ,$hikari_steps, != *,"$step",* ]] || usage
+    hikari_steps="${hikari_steps:+$hikari_steps,}$step"
+}
+
+hikari_select() {
+    [[ -n $hikari_steps ]] || return 0
+    if [[ $1 == caller && $hikari_steps == fw ]]; then
+        # --caller already creates the fw-only plan, never a definition wrapper.
+        return 0
+    fi
+    [[ $1 == only && ,$hikari_steps, != *,fw,* ]] || {
+        echo 'Specify --only SYMBOL for numeric steps or --caller SYMBOL for -enable-funcwra.' >&2
+        exit 2
+    }
+    export AURORA_PASSES=$hikari_steps
+}

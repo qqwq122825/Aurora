@@ -57,6 +57,7 @@
                 "$(SRCROOT)/../Engine/xcode-rule",
                 "$(SRCROOT)/../Engine/clang-module",
                 "$(SRCROOT)/../Engine/hikari-methods.py",
+                "$(SRCROOT)/../Engine/hikari-options.sh",
                 "$(SRCROOT)/../Engine/aurora",
                 "$(SRCROOT)/../Engine/Aurora.cpp",
                 "$(SRCROOT)/../Engine/AuroraMarkers.h",

@@ -1,4 +1,4 @@
-# Aurora 0.13.0
+# Aurora 0.14.0
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -12,6 +12,7 @@ Aurora 是独立实现，兼容 [Hikari 的部分函数标记](https://github.co
 ./Aurora.command --version
 ./Aurora.command                     # 编译并运行 Swift 示例
 ./Aurora.command --simd              # Swift SIMD、C 向量与范围检查
+./Aurora.command --split             # 拆分次数、PHI、单函数和兼容参数回归
 ./Aurora.command --fw                # 调用点、函数范围与客户端回归
 ./Aurora.command --clang             # C、C++、Objective-C 回归
 ./Aurora.command --hikari-methods    # 旧式 Objective-C 标记回归
@@ -44,6 +45,29 @@ C 示例：
 ```
 
 `--only` 不做模糊匹配，也不会把选择扩展到其他重载、内联副本或特化版本。目标不存在、不受支持或没有有效变换时，构建会失败。变换可能增加体积和运行时间；不要用它存放密钥或代替权限校验。
+
+## 使用 Hikari 风格的步骤开关
+
+Aurora 的驱动识别 [Hikari 用法文档](https://github.com/HikariObfuscator/Hikari/wiki/Usage)中的四个开关，既可直接写，也可在每个开关前加 `-mllvm`。这些选项由 Aurora 解析，不转交给系统 LLVM。与原版全局开关不同，这里必须给出**一个明确的目标**：
+
+| 开关 | Aurora 步骤 | 选择方式 |
+|---|---|---|
+| `-enable-subobf` | sub | `--only` |
+| `-enable-splitobf` | split | `--only` |
+| `-enable-cffobf` | fla | `--only` |
+| `-enable-funcwra` | fw | `--caller` |
+
+前三项可以组合，替代 `--only` 的默认步骤，不与 `AURORA_PASSES` 混用。最后一项需单独使用。未选择目标、重复开关、未知的 `-mllvm` 参数及全局启用请求都会被拒绝。
+
+```sh
+./Engine/clang-module macosx OneLevel Engine/Tests/Partition.c --ir --only level \
+  -mllvm -enable-splitobf -mllvm -split_num=2
+./Engine/aurora Engine/Tests/Integer.ll Loop.ll -enable-splitobf -split_num=2 --only series
+```
+
+`split_num` 表示原基本块最多切几次，不是递归次数。可选 1 到 10，默认 1。循环示例的 `series` 有三个原始基本块，第二条命令使它变成五个，两个 PHI 的循环入边指向新的尾块。短块按可用指令数减少切点。仅改分块可能被后端合并，不能从 IR 块数推断机器码一定不同。
+
+不同函数可在[规则文件](Engine/Tests/Partition.rules)中分别写 `split,split_num=3 level`、`split,split_num=1 scaled`；也可使用[源码标记](Engine/Tests/Partition.c)。局部参数不隐式启用 split，显式选择仍遵守 `nosplit`。
 
 ## 只包装一个调用者的调用点
 
