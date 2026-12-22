@@ -1,4 +1,4 @@
-# Aurora 0.30.0
+# Aurora 0.31.0
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -13,6 +13,7 @@ Aurora 是独立实现，兼容 [Hikari 的部分函数标记](https://github.co
 ./Aurora.command                     # 编译并运行 Swift 示例
 ./Aurora.command --boundary         # 小型内联函数、声明标记及调用点验证
 ./Aurora.command --signatures       # Swift 和 C++ 重载、签名冲突及源码否定标记
+./Aurora.command --reductions        # 整数归约与位计数回归
 ./Aurora.command --simd              # Swift SIMD、C 向量与范围检查
 ./Aurora.command --sub               # 逐运算选择、乘法、SIMD 与整数边界回归
 ./Aurora.command --local-split       # 数组、读写别名、循环和写时复制
@@ -363,6 +364,23 @@ fw,fw_times=1 neighbor
 ```
 
 上例中 `project` 的三个调用点各有两层，`neighbor` 的一个调用点只有一层。其他函数不参与。每行只继承命令行默认值，不继承上一行。源码也可用 [AURORA_FUNCTION 标记](Engine/Tests/ForwardProfiles.c) 逐项设置。显式选择不使用源码正向设置，始终遵守 `nofw` 和 `nowrap`。运行 `./Aurora.command --fw` 对照六种构建。
+
+## 整数归约与位计数
+
+如果目标函数包含 SIMD 求和、最值或位计数，Aurora 能保留这些 LLVM 内建调用，只处理它们周围符合条件的运算。下面两个例子都只选择一个函数：
+
+```sh
+./Engine/clang-module macosx TileOne Engine/Tests/Tile.c --single-marked --ir
+./Engine/swift-module macosx Tile SwiftTile Engine/Tests/Tile.swift \
+  -enable-subobf --signature 'Tile.tileScore(Swift.SIMD4<Swift.UInt32>, Swift.UInt32) -> Swift.UInt32'
+./Aurora.command --audit TileAudit --source Engine/Tests/Tile.c \
+  --single-marked --run-client Engine/Tests/TileClient.c
+./Aurora.command --reductions
+```
+
+- [C](Engine/Tests/Tile.c) 和 [Swift](Engine/Tests/Tile.swift) 的计分函数均把四个 UInt32 通道求和，再使用乘法和位计数。日志中的 `intBuiltins=2` 表示保留的内建调用数，不是新增的变换次数。`--explain` 也会列出该数值。
+- 整数向量归约：`llvm.vector.reduce.` 的 `add / mul / and / or / xor / smin / smax / umin / umax`。标量及逐通道整数运算：`ctpop / ctlz / cttz / bitreverse / bswap`。仅接受 LLVM 合法的 8、16、32、64 位数据类型；固定向量为 2–16 个通道、合计不超过 128 位。此项不包含布尔掩码归约、可伸缩向量和浮点归约。
+- 处理前后核对调用身份、顺序、重载及 `ctlz/cttz` 的零输入约定。只含内建运算的函数不会因此成为 `sub` 的候选。读写缓冲区仍受局部模式限制。[回归](Engine/verify-reductions.py) 对比原生客户端、单目标和逐函数规则，并单独验证 6 组拒绝路径。没有启动 iOS 模拟器时，模拟器只编译链接。
 
 ## SIMD 单函数示例
 

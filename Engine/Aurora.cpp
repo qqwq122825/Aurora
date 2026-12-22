@@ -1,4 +1,4 @@
-// Aurora 0.30.0: bounded numeric pipelines and local integer arithmetic edits.
+// Aurora 0.31.0: bounded numeric pipelines and local integer arithmetic edits.
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
@@ -21,6 +21,7 @@
 #include "llvm/Transforms/Utils/LowerSwitch.h"
 #include "llvm/Transforms/Utils/PromoteMemToReg.h"
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <cxxabi.h>
@@ -88,8 +89,53 @@ bool numeric(Type *T) {
          S->getNumElements() <= 4 && llvm::all_of(S->elements(), scalar);
 }
 
-bool numericIntrinsic(Intrinsic::ID ID) {
-  switch (ID) {
+// These are supported data operations, not substitution candidates.
+// Whitelist exact LLVM IDs and bound the types in both numeric and local
+// functions. In particular, a mask or an unusual scalar width is not a
+// data lane, and a reduction must return one element of its input vector.
+bool integerBuiltin(const IntrinsicInst &II) {
+  bool Reduction = false, ZeroPolicy = false;
+  switch (II.getIntrinsicID()) {
+  case Intrinsic::vector_reduce_add:
+  case Intrinsic::vector_reduce_mul:
+  case Intrinsic::vector_reduce_and:
+  case Intrinsic::vector_reduce_or:
+  case Intrinsic::vector_reduce_xor:
+  case Intrinsic::vector_reduce_smin:
+  case Intrinsic::vector_reduce_smax:
+  case Intrinsic::vector_reduce_umin:
+  case Intrinsic::vector_reduce_umax:
+    Reduction = true;
+    break;
+  case Intrinsic::ctlz:
+  case Intrinsic::cttz:
+    ZeroPolicy = true;
+    break;
+  case Intrinsic::ctpop:
+  case Intrinsic::bitreverse:
+  case Intrinsic::bswap:
+    break;
+  default:
+    return false;
+  }
+  if (II.arg_size() != (ZeroPolicy ? 2u : 1u))
+    return false;
+  Type *Input = II.getArgOperand(0)->getType();
+  Type *Lane = Input->getScalarType();
+  if (!(Lane->isIntegerTy(8) || Lane->isIntegerTy(16) ||
+        Lane->isIntegerTy(32) || Lane->isIntegerTy(64)) ||
+      unsupportedVector(Input))
+    return false;
+  if (Reduction)
+    return fixedLanes(Input) && II.getType() == Lane;
+  if (ZeroPolicy && (!isa<ConstantInt>(II.getArgOperand(1)) ||
+                     !II.getArgOperand(1)->getType()->isIntegerTy(1)))
+    return false;
+  return II.getType() == Input;
+}
+
+bool numericIntrinsic(const IntrinsicInst &II) {
+  switch (II.getIntrinsicID()) {
   case Intrinsic::sadd_with_overflow:
   case Intrinsic::uadd_with_overflow:
   case Intrinsic::ssub_with_overflow:
@@ -115,7 +161,7 @@ bool numericIntrinsic(Intrinsic::ID ID) {
   case Intrinsic::expect_with_probability:
     return true;
   default:
-    return false;
+    return integerBuiltin(II);
   }
 }
 
@@ -167,7 +213,7 @@ StringRef rejection(Function &F, bool AllowDirectSites = false) {
             return "trap-layout";
           continue;
         }
-        if (!numericIntrinsic(II->getIntrinsicID()))
+        if (!numericIntrinsic(*II))
           return "unsupported-intrinsic";
         if (!numeric(II->getType()))
           return "intrinsic-result";
@@ -313,7 +359,7 @@ StringRef localRejection(Function &F, bool RequireSub = true) {
           if (ID == Intrinsic::trap) {
             if (!isa_and_nonnull<UnreachableInst>(I.getNextNode()))
               return "trap-layout";
-          } else if (!numericIntrinsic(ID) && ID != Intrinsic::lifetime_start &&
+          } else if (!numericIntrinsic(*II) && ID != Intrinsic::lifetime_start &&
                      ID != Intrinsic::lifetime_end)
             return "intrinsic";
         } else
@@ -339,6 +385,19 @@ StringRef localRejection(Function &F, bool RequireSub = true) {
   if (RequireSub && !Candidate)
     return "no-eligible-integer-op";
   return {};
+}
+
+// Preserve each call, its exact overload, and ctlz/cttz's immarg even
+// when an arithmetic producer feeding the operation changes. Capture the
+// original identities before editing; never dereference an erased call.
+using BuiltinTrace = SmallVector<std::array<const Value *, 3>, 8>;
+BuiltinTrace integerBuiltins(Function &F) {
+  BuiltinTrace Calls;
+  for (Instruction &I : instructions(F))
+    if (auto *II = dyn_cast<IntrinsicInst>(&I); II && integerBuiltin(*II))
+      Calls.push_back({II, II->getCalledOperand(),
+                       II->arg_size() == 2 ? II->getArgOperand(1) : nullptr});
+  return Calls;
 }
 
 // Within a local edit these objects must retain their identity and order.
@@ -1470,8 +1529,11 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
                  << "\tlocal-rejected=" << LocalWhy;
         else
           continue;
-        if (Explain && (Why.empty() || CanSplit || localRejection(F).empty()))
+        if (Explain && (Why.empty() || CanSplit || localRejection(F).empty())) {
           outs() << "\tsubOps=" << describeSubOps((Veto & 1) ? 0 : eligibleSubOps(F));
+          if (auto N = integerBuiltins(F).size())
+            outs() << "\tintBuiltins=" << N;
+        }
         if (Explain && It != Profiles.end())
           explainSource(It->second);
         if (Veto & 16)
@@ -1689,6 +1751,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
     for (auto &P : Work) {
       Function *F = P.Fn;
       auto Before = F->size();
+      auto Builtins = integerBuiltins(*F);
       Shape BeforeShape;
       if (P.Local)
         BeforeShape = protectedShape(*F);
@@ -1740,6 +1803,11 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
       }
       AM.invalidate(*F, PreservedAnalyses::none());
       auto After = F->size();
+      if (Builtins != integerBuiltins(*F)) {
+        M.getContext().emitError("integer builtin identity or zero policy changed: " +
+                                 F->getName());
+        return PreservedAnalyses::none();
+      }
       if (P.Wrap)
         wrap(*F);
       if (!(Sub || Split || Cases || P.Wrap || Forwarded) ||
@@ -1753,6 +1821,8 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
       Log << " sub=" << Sub << " split=" << Split << " cases=" << Cases
           << " blocks=" << Before << "->" << After
           << " wrap=" << unsigned(P.Wrap) << " seed=" << Seed;
+      if (!Builtins.empty())
+        Log << " intBuiltins=" << Builtins.size();
       if (P.SubFilter)
         Log << " subOps=" << describeSubOps(P.SubFilter);
       if (P.SplitCount)
@@ -1780,7 +1850,7 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
 };
 } // namespace
 extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
-  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.30.0", [](PassBuilder &P) {
+  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.31.0", [](PassBuilder &P) {
             // Do not change an ordinary compilation just because the plugin
             // was loaded. The driver opts in only for this compiler process.
             if (const auto *A = std::getenv("AURORA_CLANG_ANNOTATIONS");
