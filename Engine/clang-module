@@ -4,7 +4,7 @@ set -euo pipefail
 export TOOLCHAINS=com.apple.dt.toolchain.XcodeDefault
 root=$(cd "$(dirname "$0")" && pwd -P)
 usage() {
-    echo 'usage: Engine/clang-module SDK NEW_DIRECTORY FILE.{c,cc,cpp,cxx,m,mm} [--only SYMBOL | --rules FILE | --plain] [--hikari-methods STEPS] [--ir] [--target ARCH MIN_OS]' >&2
+    echo 'usage: Engine/clang-module SDK NEW_DIRECTORY FILE.{c,cc,cpp,cxx,m,mm} [--only SYMBOL | --rules FILE | --plain] [--hikari-methods STEPS] [-fw_times=1..4] [-fw_prob=0..100] [--ir] [--target ARCH MIN_OS]' >&2
     exit 2
 }
 [[ $# -ge 3 ]] || usage
@@ -13,6 +13,12 @@ ir=no; selection=annotation; arch=; minOS=; legacy=
 unset AURORA_ONLY AURORA_SYMBOLS AURORA_RULES_FILE
 while [[ $# -gt 0 ]]; do
     case $1 in
+        -fw_times=*)
+            [[ -z ${AURORA_FW_TIMES+x} && ${1#*=} =~ ^[1-4]$ ]] || usage
+            export AURORA_FW_TIMES=${1#*=}; shift;;
+        -fw_prob=*)
+            [[ -z ${AURORA_FW_PROB+x} && ${1#*=} =~ ^([0-9]|[1-9][0-9]|100)$ ]] || usage
+            export AURORA_FW_PROB=${1#*=}; shift;;
         --hikari-methods)
             [[ -z $legacy && -n ${2:-} ]] || usage
             legacy=$2; shift 2;;
@@ -63,7 +69,7 @@ prepare_methods() {
     flags+=(-ivfsoverlay "$work/methods.json")
 }
 if [[ $selection == plain ]]; then
-    [[ $ir == no ]] || usage
+    [[ $ir == no && -z ${AURORA_FW_PROB+x} && -z ${AURORA_FW_TIMES+x} ]] || usage
     if [[ ${CONFIGURATION:-} == Debug ]]; then flags+=(-O0 -g); fi
     prepare_methods "$(xcrun --sdk "$sdk" --find "$tool")"
     xcrun --sdk "$sdk" "$tool" "${flags[@]}" "$dialect" -I "$root" -c "$src" -o "$work/Module.o"

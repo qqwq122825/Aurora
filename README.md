@@ -1,4 +1,4 @@
-# Aurora 0.11.0
+# Aurora 0.12.0
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -12,6 +12,7 @@ Aurora 是独立实现，兼容 [Hikari 的部分函数标记](https://github.co
 ./Aurora.command --version
 ./Aurora.command                     # 编译并运行 Swift 示例
 ./Aurora.command --simd              # Swift SIMD、C 向量与范围检查
+./Aurora.command --fw                # 调用点、函数范围与客户端回归
 ./Aurora.command --clang             # C、C++、Objective-C 回归
 ./Aurora.command --hikari-methods    # 旧式 Objective-C 标记回归
 ./Aurora.command --xcode             # Xcode 静态库与独立客户端回归
@@ -43,6 +44,19 @@ C 示例：
 ```
 
 `--only` 不做模糊匹配，也不会把选择扩展到其他重载、内联副本或特化版本。目标不存在、不受支持或没有有效变换时，构建会失败。变换可能增加体积和运行时间；不要用它存放密钥或代替权限校验。
+
+## 只包装一个调用者的调用点
+
+要使用 [FunctionWrapper](https://github.com/HikariObfuscator/Hikari/wiki/FunctionWrapper) 风格的调用点包装，请用一行规则 `fw project`，而不是会禁止新建函数的 `--only`：
+
+```sh
+./Engine/clang-module macosx ForwardObject Engine/Tests/Forward.c --ir \
+  --rules Engine/Tests/Forward.rules -fw_times=2 -fw_prob=100
+```
+
+[示例](Engine/Tests/Forward.c) 的 `project` 调用两次 `adjust` 和一次 `tone`。这条规则只改写 `project` 的函数体，每处增加两个内部转发函数。检查 `ForwardObject/Module.ll` 和 `Aurora.log`：应出现 `fwSites=3/3 fwTimes=2`，其他调用者仍直接调用原函数。也可以省略规则，按源码 `AURORA_FUNCTION(fw)` 或 `annotate("fw")` 选择。
+
+只支持模块内已定义、直接调用的数值叶函数，不包装外部 API、间接调用或递归调用。名字和调用关系仍然可见，包装会增加体积，不能据此推断可读性大幅下降。优化后调用可能已被内联，先用 `Engine/aurora --explain INPUT.ll` 检查可用调用点。
 
 ## SIMD 单函数示例
 
