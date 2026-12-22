@@ -15,7 +15,8 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 TOOLS = Path(os.environ.get('LLVM_ROOT', '/opt/homebrew/opt/llvm@21')) / 'bin'
-TARGET = 'arm64-apple-macosx13.0'
+sys.dont_write_bytecode = True
+from instruction_review import TARGET, review
 DEMO = '$s11AuroraScene12PreviewCurveV5levelys5UInt8Vs6UInt16VF'
 CXX = {'.cc', '.cpp', '.cxx', '.mm'}
 CLANG = CXX | {'.c', '.m'}
@@ -158,7 +159,8 @@ def machine(file, prefix, run, symbol, peers, linked=False):
                 backward += 1
         if op == 'br':
             indirect += 1
-    prefix.with_suffix('.target.asm').write_text('\n'.join(lines) + '\n')
+    listing = '\n'.join(lines) + '\n'
+    prefix.with_suffix('.target.asm').write_text(listing)
     nearby = {}
     for name in sorted(peers & addresses.keys()):
         items = indices(name)
@@ -176,7 +178,15 @@ def machine(file, prefix, run, symbol, peers, linked=False):
             dest = re.match(r'\s*0x([0-9a-f]+)\b', tail)
             if dest and int(dest[1], 16) == target[0]:
                 incoming[op].append(hex(address))
-    return dict(incoming=incoming, text_start=start, text_end=end, symbol_start=target[0], symbol_end=ranges[target[0]],
+    # Use a second tool to map virtual addresses to actual file bytes.
+    header = run('xcrun', 'otool', '-l', file)
+    text = re.findall(r'sectname __text\s+segname __TEXT\s+addr (0x\w+)\s+size (0x\w+)\s+offset (\d+)', header)
+    require(len(text) == 1 and (int(text[0][0], 16), int(text[0][1], 16)) == (start, size),
+            'otool and llvm-objdump disagree about __text')
+    offset = int(text[0][2]) + target[0] - start
+    return dict(file_offset=offset, image_sha256=sha(file.read_bytes()),
+                symbols_sha256=sha(symbols.encode()), assembly_sha256=sha(listing.encode()),
+                incoming=incoming, text_start=start, text_end=end, symbol_start=target[0], symbol_end=ranges[target[0]],
                 instructions=len(target), bytes=4*len(target), branches=branches,
                 conditional=conditions, backward=backward, indirect=indirect,
                 sha256=digest(target), nearby=nearby)
@@ -350,6 +360,7 @@ def audit(args, out):
         report['comparison'][layer] = dict(target_equal=x['sha256'] == y['sha256'],
             instruction_delta=y['instructions'] - x['instructions'],
             branch_delta=y['branches'] - x['branches'], comparable_neighbors=len(siblings))
+    report['instruction_review'] = review(out, report)
     (out/'summary.json').write_text(json.dumps(report, indent=2, ensure_ascii=False) + '\n')
     render(out, report)
 
@@ -358,7 +369,7 @@ def render(out, report):
     plain, only = report['builds'].values()
     comparison = report['comparison']
     heading = '相同' if comparison['archive']['target_equal'] else '不同'
-    md = ['# Aurora 0.19.0 · 单函数静态对照', '',
+    md = ['# Aurora 0.20.0 · 单函数静态对照', '',
           f'**静态库中目标符号的指令字节{heading}。** 统一使用同一份优化后的 IR 和同一后端。',
           f'共 {report["defined"]} 个原始函数定义，只有指定函数的 IR 发生变化，未增删函数。', '',
           '~~~text', *([report['signature']] if report['signature'] else []), report['symbol'], report['stats'].strip(), '~~~', '',
@@ -386,6 +397,17 @@ def render(out, report):
         status = '相同' if delta['target_equal'] else '不同'
         label = '归档' if layer == 'archive' else '链接后'
         md.append(f'- {label}：目标指令字节{status}。其他可比较的符号中，{n}/{delta["comparable_neighbors"]} 个的指令字节未变。')
+        detail = report['instruction_review']['layers'][layer]
+        category = detail['classification']
+        offsets = detail['changed_offsets']
+        if category == 'source-swap':
+            locations = '、'.join(hex(i) for i in offsets[:8])
+            md.append(f'  - 仅交换可交换整数运算的源寄存器，共 {len(offsets)} 处。相对函数入口的字节偏移（最多列 8 处）：{locations}。')
+        elif category == 'resized':
+            md.append('  - 指令数不同，不逐位置计数，以免将插入后的整体错位算成多处修改。')
+        elif category == 'other':
+            md.append(f'  - 共 {len(offsets)} 个位置的指令字不同，不能仅用源寄存器交换解释。')
+    md.append('- 以上比较已核对文件偏移和原始机器码；即使字节不同，也不能据此认定可读性大幅下降。')
     member = '一致' if report['member_equal'] else '不同'
     md += [f'- 两组归档重新提取的对象与各自入库前完全相同。两组对象之间的 SHA-256 {member}。',
            f'- 静态库大小：{plain["archive_bytes"]} → {only["archive_bytes"]} 字节。']

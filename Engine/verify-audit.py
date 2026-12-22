@@ -53,11 +53,86 @@ def check(out, source, symbol, defined, *args, expected=None):
         else:
             require(report['runtime'] == 'not-run' and 'executable' not in info, 'unexpected execution')
             require(not (folder/'Client').exists(), 'unexpected executable')
+    review_report(out, report['instruction_review'])
     print('checked:', symbol, 'defined:', defined, report['runtime'], report['comparison'])
     return report
 
 
+def review_report(out, expected=None):
+    cmd = [ROOT/'Aurora.command', '--review', out]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if expected is None:
+        require(proc.returncode == 2 and 'invalid or incomplete audit' in proc.stderr and
+                not proc.stdout, 'invalid review accepted: ' + proc.stdout + proc.stderr)
+    else:
+        require(proc.returncode == 0, proc.stderr)
+        require(json.loads(proc.stdout) == expected, 'offline review differs')
+
+
+def test_review(out, report):
+    review_report(out, report['instruction_review'])
+    original = {p: digest(p) for p in out.rglob('*') if p.is_file()}
+    for name in ('Only/linked.target.asm', 'Plain/archive.target.asm', 'Plain/stdout.bin',
+                 'Only/Client', 'Plain/from-archive.o', 'Only/archive.symbols.txt'):
+        path = out/name
+        saved = path.read_bytes()
+        path.write_bytes(saved[4:])
+        review_report(out)
+        path.write_bytes(saved)
+    summary = out/'summary.json'
+    saved = summary.read_bytes()
+    for section, key, value in [('instruction_review', 'layers', {}),
+                                ('builds', 'Plain', {}), ('comparison', 'archive', {})]:
+        changed = json.loads(saved)
+        changed[section][key] = value
+        summary.write_text(json.dumps(changed))
+        review_report(out)
+    summary.write_bytes(saved)
+    asm = out/'Plain/archive.target.asm'
+    real = asm.rename(out/'original.asm')
+    asm.symlink_to(real)
+    review_report(out)
+    asm.unlink()
+    real.rename(asm)
+    review_report(out, report['instruction_review'])
+    require(original == {p: digest(p) for p in out.rglob('*') if p.is_file()}, 'report changed')
+    print('review: PASS rejected=10 readOnly=ok')
+
+
+def test_words():
+    import sys
+    sys.dont_write_bytecode = True
+    from instruction_review import compare
+
+    # Assemble the fixtures independently of the masks used by the decoder.
+    import os
+    mc = Path(os.environ.get('LLVM_ROOT', '/opt/homebrew/opt/llvm@21'))/'bin/llvm-mc'
+    pairs = [(op, reg) for op in ('add', 'mul', 'eor', 'and', 'orr', 'sub') for reg in 'wx']
+    fixtures = [f'{op} {reg}0, {reg}{a}, {reg}{b}' for op, reg in pairs
+                for a, b in ((8, 9), (9, 8))]
+    fixtures.extend(['add w0, w9, w8, lsl #1', 'add w0, w8, w9, lsl #1',
+                     'add w1, w9, w8', 'add w0, w9, #8', 'adds w0, w9, w8'])
+    output = subprocess.check_output([mc, '-triple=arm64-apple-macosx', '-show-encoding'],
+                                     input='\n'.join(fixtures)+'\n', text=True)
+    words = [int.from_bytes(bytes(int(x, 16) for x in enc.split(',')), 'little')
+             for enc in re.findall(r'encoding: \[([ x0-9a-f,]+)\]', output)]
+    require(len(words) == len(fixtures), 'assembly fixture count')
+    for i, (op, _) in enumerate(pairs):
+        result = compare([words[2*i]], [words[2*i+1]])
+        category = 'other' if op == 'sub' else 'source-swap'
+        require(result == dict(classification=category, changed_offsets=[0]), op)
+    for a, b in [(0, 3), (0, 5), (-5, -4), (0, -3), (0, -2), (0, -1), (0, -5)]:
+        require(compare([words[a]], [words[b]])['classification'] == 'other', 'false swap')
+    require(compare(words, words)['classification'] == 'identical', 'false change')
+    require(compare(words, words[1:]) == dict(classification='resized', changed_offsets=None),
+            'compared shifted offsets')
+    require(compare(words[:3], [words[1], words[1], words[0]]) ==
+            dict(classification='other', changed_offsets=[0, 8]), 'mixed changes')
+    print('review: PASS ARM64 words=29 widths=2')
+
+
 def verify(tmp):
+    test_words()
     source = tmp/'有空格 Partition.c'
     source.write_bytes((TESTS/'Partition.c').read_bytes())
     selected = ['--source', source, '--only', 'level']
@@ -65,6 +140,7 @@ def verify(tmp):
     single = check(tmp/'C 输出', source, 'level', 4, '--passes', 'split', '--split-num', '2',
                    '--run-client', client, expected='inputs=131072 mismatch=0')
     require('splitNum=2 source=only' in single['stats'], 'wrong profile')
+    test_review(tmp/'C 输出', single)
     # Check the report against the emitted bytes, not assumptions about codegen.
     for layer in ('archive', 'executable'):
         a, b = (single['builds'][k][layer] for k in ('Plain', 'Only'))

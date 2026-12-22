@@ -1,4 +1,4 @@
-# Aurora 0.19.0
+# Aurora 0.20.0
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -25,6 +25,25 @@ Aurora 是独立实现，兼容 [Hikari 的部分函数标记](https://github.co
 ```
 
 最后一条命令需要 Apple Silicon Mac 和一个尚不存在的输出目录。打开 `SingleFunctionAudit/REPORT.md` 查看静态库、链接后程序和运行结果的对照。直接用 SwiftPM 打开 Package.swift 只会运行原生对照。
+
+## 复核已有的单函数报告
+
+```sh
+./Aurora.command --review SingleFunctionAudit
+```
+
+`--audit` 在生成报告时自动做一次检查。`--review` 只读取已有目录并输出 JSON，不运行其中的程序或命令，也不重新编译。静态库成员和链接后程序分别判断；只做静态对照时没有 `executable`。
+
+| classification | 含义 |
+|---|---|
+| `identical` | 目标区间的指令字节完全一致。 |
+| `source-swap` | 所有差异都只是无移位的 ADD、MUL、EOR、AND 或 ORR 互换两个普通源寄存器。 |
+| `other` | 长度相同，但至少一处不属于上述交换。 |
+| `resized` | 指令数不同，不按位置强行配对，`changed_offsets` 为 null。 |
+
+`changed_offsets` 是相对各自函数入口的字节偏移。例如 `[16]` 表示第 5 条指令不同。分类依据是机器码而非助记符，不判定可读性或功能等价。
+
+新报告用 `otool` 和 `llvm-objdump` 交叉核对节边界。复核时按保存的文件偏移检查提取的对象和客户端原始字节、哈希、符号范围及已有的标准输出。含完整边界的旧版报告没有文件偏移，只核对机器码序列是否存在（`legacy-sequence`）。报告内部一致不代表来源可信，也不等于重新验证整份归档或重定位。
 
 ## 核对自己的单个函数
 
