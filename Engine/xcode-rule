@@ -38,6 +38,18 @@ case ${AURORA_KEEP_BOUNDARY:-NO} in
     NO) ;;
     *) fail 'AURORA_KEEP_BOUNDARY must be YES or NO';;
 esac
+# Build settings are strings, not plugin environment variables. Never
+# let a misspelling or a broader selection fall back to the default plan.
+case ${AURORA_FROM_MARKERS:-NO} in
+    YES)
+        case ${AURORA_MODE:-plain} in
+            only|signature) args+=(--from-markers);;
+            *) fail 'AURORA_FROM_MARKERS=YES requires only or signature';;
+        esac;;
+    NO) ;;
+    *) fail 'AURORA_FROM_MARKERS must be YES or NO';;
+esac
+unset AURORA_FROM_MARKERS
 # The compiler plugin runs on the build host even when targeting iOS.
 unset SDKROOT MACOSX_DEPLOYMENT_TARGET IPHONEOS_DEPLOYMENT_TARGET AURORA_PLUGIN
 export TOOLCHAINS=com.apple.dt.toolchain.XcodeDefault

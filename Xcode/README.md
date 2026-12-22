@@ -13,9 +13,9 @@ xcodebuild -project Xcode/AuroraSample.xcodeproj -target AuroraSample \
 Debug 使用 Apple Clang，不依赖 Homebrew LLVM。Release 需要完整 Xcode 和 LLVM 21；
 安装目录不是 `/opt/homebrew/opt/llvm@21` 时，把 `LLVM_ROOT` 设为目标的用户自定义构建设置。
 
-## 选择范围
+## AuroraSample 的选择范围
 
-项目只让 `*/Curve.c` 匹配这条规则，`Pair.cpp` 和 `Sensor.m` 仍使用 Xcode 自带规则。
+在 AuroraSample 目标中，只让 `*/Curve.c` 匹配这条规则，`Pair.cpp` 和 `Sensor.m` 仍使用 Xcode 自带规则。
 在 [Aurora.xcconfig](Aurora.xcconfig) 中修改 Release 设置，或者直接给 xcodebuild 传同名设置。
 
 | AURORA_MODE | 匹配文件的处理方式 |
@@ -31,7 +31,26 @@ Debug 使用 Apple Clang，不依赖 Homebrew LLVM。Release 需要完整 Xcode 
 如果改成 `AURORA_FUNCTION = original_curve`，默认步骤与其 `nosub` 标记冲突，构建应失败。
 这时 Products 中可能保留上一次成功构建的文件，不能把它当作本次的结果。
 
-### 可选：避免指定的小函数被内联
+## 直接试用源码标记：AuroraMarked
+
+同一工程还有独立目标 `AuroraMarked`，不需要修改工程文件。它使用 [Products.c](../Engine/Tests/Products.c) 和 [AuroraMarked.xcconfig](AuroraMarked.xcconfig)。Debug 用 Apple Clang；Release 从带标记的多个定义中只取 `weighted` 自己的设置。输出是 `libAuroraMarked.a`，不覆盖 `libAuroraSample.a`。
+
+```sh
+xcodebuild -project Xcode/AuroraSample.xcodeproj -target AuroraMarked \
+  -configuration Release -sdk macosx ARCHS="$(uname -m)" build
+
+# 无需 clean，改选同一源文件里的 update
+xcodebuild -project Xcode/AuroraSample.xcodeproj -target AuroraMarked \
+  -configuration Release -sdk macosx ARCHS="$(uname -m)" AURORA_FUNCTION=update build
+```
+
+第一条应只有一条变换日志，含 `Aurora weighted`、`subOps=mul+xor` 和 `profile=markers source=only`。第二条应切换为 `Aurora update` 和 `subOps=mul`。`Pair.cpp` 与 `Sensor.m` 仍由 Xcode 编译。如果需要指定带标记的 C++ 重载，可在自己的规则中组合 `AURORA_MODE=signature` 和完整签名。
+
+- `AURORA_FROM_MARKERS=YES` 等价于命令行的 `--from-markers`，只允许 `only` 或 `signature`。不要同时传入步骤或局部参数覆盖；没有有效标记时会拒绝构建。
+- 不设置或使用 `NO` 保留原有行为。切换到 `plain`、`rules`、`annotations` 或 `caller` 时需同时关闭该开关。
+- 在原来的 `AuroraSample` 目标中，`marked_curve` 含 `fw` 标记，与禁止新增函数的单选模式冲突。请勿对它启用此设置。失败后不要把上次生成的库当成这次的结果。
+
+## 可选：避免指定的小函数被内联
 
 在 Release 配置设 `AURORA_KEEP_BOUNDARY = YES`，搭配 only、signature 或单个有效的 annotations 目标。例如在隔离的工程副本中将规则与输入文件从 Curve.c 改为 Boundary.c，设置 `AURORA_MODE = only`、`AURORA_FUNCTION = weighted` 和 `AURORA_PASSES = sub`。日志应出现 `Aurora boundary weighted directCalls=1`。默认示例 marked_curve 由库外的客户端调用，不要为它开启此选项。Debug 保持关闭。
 
@@ -42,7 +61,7 @@ Debug 使用 Apple Clang，不依赖 Homebrew LLVM。Release 需要完整 Xcode 
    启用按架构运行，源文件保留在 Compile Sources，勿另加一条重复的编译命令。
 3. 脚本内容为 `exec "$SRCROOT/Aurora/Engine/xcode-rule"`。输入列表加入
    `$(SRCROOT)/Aurora/Engine/` 下的 `xcode-rule`、`clang-module`、`aurora`、
-   `Aurora.cpp`、`AuroraMarkers.h`、`hikari-methods.py`，以及实际使用的配置、规则文件和项目头文件。
+   `Aurora.cpp`、`AuroraMarkers.h`、`hikari-methods.py`、`hikari-options.sh`，以及实际使用的配置、规则文件和项目头文件。
    这使 Xcode 能在代码或规则变化时触发重建。规则文件使用绝对路径，可由 `$(SRCROOT)` 展开。
 4. 唯一输出填写 `$(DERIVED_FILE_DIR)/Aurora/$(CURRENT_ARCH)/$(INPUT_FILE_BASE).o`。
    在目标 Build Settings 按配置设置上表中的选择项，先用 plain 对照，再切换 only。

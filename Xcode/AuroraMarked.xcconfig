@@ -1,0 +1,5 @@
+// Release only. Select one annotated definition in Products.c.
+// Change weighted to product, lanes or update; do not set AURORA_PASSES.
+AURORA_MODE = only
+AURORA_FUNCTION = weighted
+AURORA_FROM_MARKERS = YES

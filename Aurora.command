@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-version=0.22.0
+version=0.23.0
 if [[ ${1:-} == --version ]]; then echo "aurora-swift-check $version"; exit 0; fi
 if [[ ${1:-} != --export && ${1:-} != --audit && ${1:-} != --review && $# -gt 1 ]]; then echo 'usage: Aurora.command [--version | --make-toolchain | --build-only | --plain | --numeric | --simd | --buffers | --local-split | --boundary | --signatures | --sub | --split | --fw | --clang | --hikari-methods | --xcode | --audit NEW_DIRECTORY [OPTIONS] | --review AUDIT_DIRECTORY | --export NEW_DIRECTORY]' >&2; exit 2; fi
 case ${1:-} in ''|--make-toolchain|--build-only|--plain|--numeric|--simd|--buffers|--local-split|--boundary|--signatures|--sub|--split|--fw|--clang|--hikari-methods|--xcode|--audit|--review|--export) ;; *) echo 'Unknown option' >&2; exit 2;; esac
@@ -75,7 +75,7 @@ if [[ ${1:-} == --make-toolchain ]]; then
     mkdir -p "$tmp/usr/bin" "$tmp/usr/aurora/Sources/AuroraScene" "$tmp/usr/aurora/Sources/AuroraCheck" "$tmp/usr/aurora/Support"
     cp -R "$root/Engine" "$tmp/usr/aurora/"
     mkdir -p "$tmp/usr/aurora/Xcode/AuroraSample.xcodeproj"
-    cp "$root/Xcode/Aurora.xcconfig" "$tmp/usr/aurora/Xcode/"
+    cp "$root/Xcode/Aurora.xcconfig" "$root/Xcode/AuroraMarked.xcconfig" "$tmp/usr/aurora/Xcode/"
     cp "$root/Xcode/AuroraSample.xcodeproj/project.pbxproj" "$tmp/usr/aurora/Xcode/AuroraSample.xcodeproj/"
     for name in Info.plist ToolchainInfo.plist; do cp "$root/Support/Info.plist" "$tmp/$name"; done
     for item in "$usr/bin/"*; do ln -s "$item" "$tmp/usr/bin/"; done

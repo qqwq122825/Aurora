@@ -162,13 +162,102 @@ def legacy_consumer(src, tmp):
         print('xcode: legacy ' + config + ' ' + result.strip())
 
 
+def marker_consumer(src, tmp, udid):
+    """Use the distributed target as-is, without rewriting project paths."""
+    project = src / 'Xcode/AuroraSample.xcodeproj'
+    products = tmp / 'Marked Products'
+    tests = src / 'Engine/Tests'
+    expected = 'products samples=65536 edges=49 lanes=4 store=ok veto=ok neighbor=ok mismatch=0'
+    for sdk, target in [('macosx', HOST + '-apple-macosx13.0'),
+                        ('iphonesimulator', HOST + '-apple-ios16.0-simulator'),
+                        ('iphoneos', 'arm64-apple-ios16.0')]:
+        suffix = '' if sdk == 'macosx' else '-' + sdk
+        base = ['xcodebuild', '-project', project, '-target', 'AuroraMarked', '-sdk', sdk,
+                'CODE_SIGNING_ALLOWED=NO', 'ARCHS=' + target.split('-')[0],
+                'SYMROOT=' + str(products), 'OBJROOT=' + str(tmp / 'Marked Objects')]
+        if os.environ.get('LLVM_ROOT'):
+            base.append('LLVM_ROOT=' + os.environ['LLVM_ROOT'])
+
+        def build(*settings, config='Release', event=None, error=None, cached=False):
+            lib = products / (config + suffix) / 'libAuroraMarked.a'
+            before = lib.read_bytes() if lib.exists() else None
+            log = command(*base, '-configuration', config, *settings, 'build', reject=bool(error))
+            if error:
+                require(error in log, log[-2200:])
+                require(not lib.exists() or lib.read_bytes() == before, 'rejected archive changed')
+                return
+            if cached:
+                require('RuleScriptExecution ' not in log and 'Aurora rule:' not in log and
+                        before == lib.read_bytes(), 'same marker settings rebuilt')
+                return
+            events = [s for s in log.splitlines() if s.startswith('Aurora ') and ' source=' in s]
+            require('Aurora rule: Products.c mode=' in log, log[-1600:])
+            if event:
+                require(len(events) == 1 and re.fullmatch(event, events[0]), str(events))
+                print(events[0])
+            else:
+                require(not events, 'Debug must not apply source markers')
+            members = [s for s in command('/usr/bin/ar', '-t', lib).splitlines() if s.endswith('.o')]
+            require(sorted(members) == ['Pair.o', 'Products.o', 'Sensor.o'], str(members))
+            hashes = {s: hashlib.sha256(subprocess.check_output(['/usr/bin/ar', '-p', lib, s])).hexdigest()
+                      for s in members}
+            exe = tmp / ('marked-' + sdk)
+            command('xcrun', '--sdk', sdk, 'clang', '-O2', '-target', target,
+                    tests / 'ProductClient.c', lib, '-o', exe)
+            if sdk == 'macosx':
+                result = command(exe)
+            elif sdk == 'iphonesimulator' and udid:
+                result = command('xcrun', 'simctl', 'spawn', udid, exe)
+            else:
+                print('xcode: marked', sdk, config, 'linked only')
+                return hashes
+            require(expected in result.splitlines(), result)
+            print('xcode: marked', sdk, config, expected)
+            return hashes
+
+        weighted = r'Aurora weighted sub=2 split=0 cases=0 .*subOps=mul\+xor profile=markers source=only'
+        build('LLVM_ROOT=/not-installed', config='Debug')
+        first = build(event=weighted)
+        if sdk != 'macosx':
+            continue
+        build(cached=True)
+        build('AURORA_FROM_MARKERS=invalid', error='AURORA_FROM_MARKERS must be YES or NO')
+        build('AURORA_MODE=annotations', error='AURORA_FROM_MARKERS=YES requires only or signature')
+        build('AURORA_PASSES=sub', error='without step overrides')
+        build('AURORA_FUNCTION=stable', error='no active markers')
+        changed = build('AURORA_FUNCTION=update',
+                        event=r'Aurora update sub=1 .*subOps=mul scope=local shape=ok profile=markers source=only')
+        conventional = build('AURORA_FROM_MARKERS=NO', event=r'Aurora weighted .*ssa=1 .* source=only')
+        require(first == build(event=weighted), 'marker selection did not reproduce the original objects')
+        # Different profiles can produce identical machine code. Compare
+        # against independent, uncached driver builds, not an assumed hash delta.
+        plugin = tmp / 'Reference.bundle'
+        command(src / 'Engine/aurora', '--build', plugin)
+        for label, selected, opts, observed in [
+            ('weighted', 'weighted', ['--from-markers'], first),
+            ('update', 'update', ['--from-markers'], changed),
+            ('default', 'weighted', [], conventional),
+        ]:
+            dest = tmp / ('Control-' + label)
+            command('env', 'AURORA_PLUGIN=' + str(plugin), src / 'Engine/clang-module',
+                    'macosx', dest, tests / 'Products.c', '--only', selected, *opts,
+                    '--target', HOST, '13.0')
+            digest = hashlib.sha256((dest / 'Module.o').read_bytes()).hexdigest()
+            require(observed['Products.o'] == digest, 'wrong archive member for ' + label)
+            require(all(first[n] == observed[n] for n in ('Pair.o', 'Sensor.o')), 'native member changed')
+            print('xcode: control', label, digest)
+        require(first['Products.o'] != changed['Products.o'], 'old function selection reused')
+        print('xcode: marked cached=ok changed=ok rejected=4 native=2/2 restored=3/3')
+
+
 def check(tmp):
     src = tmp / 'Local Checkout'
     engine = src / 'Engine'
     project = src / 'Xcode/AuroraSample.xcodeproj'
     project.mkdir(parents=True)
     shutil.copytree(ROOT / 'Engine', engine)
-    for rel in ('Xcode/Aurora.xcconfig', 'Xcode/AuroraSample.xcodeproj/project.pbxproj'):
+    for rel in ('Xcode/Aurora.xcconfig', 'Xcode/AuroraMarked.xcconfig',
+                'Xcode/AuroraSample.xcodeproj/project.pbxproj'):
         shutil.copy2(ROOT / rel, src / rel)
     products = tmp / 'Build Products'
     derived = tmp / 'Build Temp'
@@ -266,6 +355,7 @@ def check(tmp):
         restored = build('only', expect=('marked_curve',))
         require(restored == single, 'switching back failed to reproduce the original objects')
         print('xcode: ruleDependency=ok otherMembers=2/2 restored=3/3')
+    marker_consumer(src, tmp, udid)
     boundary_consumer(src, tmp)
     signature_consumer(src, tmp)
     caller_consumer(src, tmp)
