@@ -1,4 +1,4 @@
-AURORA   /   Swift + LLVM 21   ·   0.17.0
+AURORA   /   Swift + LLVM 21   ·   0.18.0
 适用于 macOS 的源码预览，独立实现，不是 Hikari 的完整移植版。
 
 01  只处理一个函数（推荐）
@@ -291,3 +291,18 @@ AURORA_FUNCTION(sub) AURORA_FUNCTION(sub_ops=mul+xor)。显式选择忽略正向
 它不是源码解析器，仅匹配当前优化后 IR 中能显示签名的 Swift 和 C++ 定义。普通 C、Objective-C 和无法识别的名称仍用 --only。
 若多个定义显示相同签名，即使其中一个不支持当前步骤或被否定标记禁用，也拒绝选择。请改用精确 IR 名称。
 --signature 不创建包装函数，不改变自动模式或规则文件的语法。更新 Aurora 后重新生成自己缓存的 AURORA_PLUGIN。
+
+18. 保留一个 Clang 函数的调用边界
+  ./Aurora.command --boundary
+  ./Engine/clang-module macosx Early Engine/Tests/Boundary.c --before-inline
+  ./Engine/clang-module macosx Only Engine/Tests/Boundary.c --keep-boundary --only weighted -enable-subobf --ir
+  ./Engine/clang-module macosx Auto Engine/Tests/BoundaryMarked.c --keep-boundary --ir
+  ./Aurora.command --audit SingleCall --source Engine/Tests/Boundary.c --keep-boundary --only weighted --passes sub --run-client Engine/Tests/BoundaryClient.c
+
+--before-inline 列出前端发出的定义和直接调用位置，不代表最终支持的变换；--explain 检查已优化的 IR。
+--keep-boundary 默认关闭。在优化前只给一个定义设置 noinline；保留其他函数的正常优化和源码的否定标记。
+它必须在同一文件内有其他函数直接调用它，不能用于 always_inline。优化前后均检查；不会为无用定义创建调用。
+clang-module 支持 --only、--signature 或一个有效的自动目标；不可与 --caller、--rules 或 --plain 同用。
+--audit 必须显式指定 --only 或 --signature。两组共用已经保留边界的优化后 IR，不是与任意未加选项的编译比较。
+链接后 incoming.bl 记录外部指向入口的直接调用位置，incoming.b 记录直接跳转位置，可能包括尾调用。不对未重定位的归档计算。
+不修改源文件。已有插件需重建。Xcode 自定义规则仅对需要此行为的 Release 配置开启 AURORA_KEEP_BOUNDARY=YES。

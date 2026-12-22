@@ -98,6 +98,35 @@ def signature_consumer(src, tmp):
         pbx.write_text(original)
 
 
+def boundary_consumer(src, tmp):
+    project = src / 'Xcode/AuroraSample.xcodeproj'
+    pbx = project / 'project.pbxproj'
+    original = pbx.read_text()
+    pbx.write_text(original.replace('Curve.c', 'Boundary.c'))
+    products = tmp / 'Boundary Products'
+    args = ['xcodebuild', '-project', project, '-target', 'AuroraSample',
+            '-sdk', 'macosx', '-configuration', 'Release', 'ARCHS=' + HOST,
+            'SYMROOT=' + str(products), 'OBJROOT=' + str(tmp / 'Boundary Objects'),
+            'CODE_SIGNING_ALLOWED=NO', 'AURORA_MODE=only', 'AURORA_PASSES=sub',
+            'AURORA_FUNCTION=weighted', 'AURORA_KEEP_BOUNDARY=YES']
+    if os.environ.get('LLVM_ROOT'):
+        args.append('LLVM_ROOT=' + os.environ['LLVM_ROOT'])
+    try:
+        log = command(*args, 'build')
+        events = [s for s in log.splitlines() if s.startswith('Aurora ') and ' source=' in s]
+        require('Aurora boundary weighted directCalls=1' in log, log[-1500:])
+        require(len(events) == 1 and events[0].startswith('Aurora weighted ') and
+                events[0].endswith('source=only'), str(events))
+        exe = tmp / 'boundary'
+        command('xcrun', '--sdk', 'macosx', 'clang', '-target', HOST + '-apple-macosx13.0',
+                src / 'Engine/Tests/BoundaryClient.c', products / 'Release/libAuroraSample.a', '-o', exe)
+        result = command(exe).strip()
+        require(result == 'boundary inputs=65536 mismatch=0 neighbor=ok', result)
+        print('xcode: ' + result)
+    finally:
+        pbx.write_text(original)
+
+
 def legacy_consumer(src, tmp):
     # Redirect the rule only in the isolated copy, not in the sample on disk.
     project = src / 'Xcode/AuroraSample.xcodeproj'
@@ -237,6 +266,7 @@ def check(tmp):
         restored = build('only', expect=('marked_curve',))
         require(restored == single, 'switching back failed to reproduce the original objects')
         print('xcode: ruleDependency=ok otherMembers=2/2 restored=3/3')
+    boundary_consumer(src, tmp)
     signature_consumer(src, tmp)
     caller_consumer(src, tmp)
     legacy_consumer(src, tmp)

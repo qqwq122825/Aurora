@@ -38,6 +38,7 @@ def options():
     target = p.add_mutually_exclusive_group()
     target.add_argument('--signature', metavar='TEXT', help='exact Swift or C++ signature from --explain')
     target.add_argument('--only', metavar='SYMBOL', help='exact IR name or printable Objective-C method')
+    p.add_argument('--keep-boundary', action='store_true', help='preserve one directly called Clang definition before optimization')
     p.add_argument('--module', help='required module name for Swift')
     p.add_argument('--passes', help='comma-separated subset of sub,split,fla,ssa')
     p.add_argument('--sub-ops', help='plus-separated subset of add,sub,mul,and,or,xor')
@@ -64,7 +65,10 @@ def options():
     args.swift = args.source.is_dir() or args.source.suffix == '.swift'
     if not args.source.is_dir() and not args.source.is_file():
         p.error('source not found')
+    args.direct_calls = None
     if args.swift:
+        if args.keep_boundary:
+            p.error('--keep-boundary requires a C-family source')
         if not re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', args.module or ''):
             p.error('use --module NAME with a Swift source')
     elif args.source.suffix not in CLANG or args.module is not None:
@@ -106,7 +110,7 @@ def definitions(path):
     return result
 
 
-def machine(file, prefix, run, symbol, peers):
+def machine(file, prefix, run, symbol, peers, linked=False):
     symbols = run('xcrun', 'nm', '-n', file)
     prefix.with_suffix('.symbols.txt').write_text(symbols)
     addresses = {}
@@ -160,7 +164,19 @@ def machine(file, prefix, run, symbol, peers):
         items = indices(name)
         if items:
             nearby[name] = digest(items)
-    return dict(text_start=start, text_end=end, symbol_start=target[0], symbol_end=ranges[target[0]],
+    # Before linking, relocations need not contain the destination yet.
+    # In a linked image count only explicit jumps from outside this range.
+    # A B may be a tail call, so report it separately from BL.
+    incoming = None
+    if linked:
+        incoming = {'bl': [], 'b': []}
+        for address, (_, op, tail) in sorted(words.items()):
+            if op not in incoming or target[0] <= address < ranges[target[0]]:
+                continue
+            dest = re.match(r'\s*0x([0-9a-f]+)\b', tail)
+            if dest and int(dest[1], 16) == target[0]:
+                incoming[op].append(hex(address))
+    return dict(incoming=incoming, text_start=start, text_end=end, symbol_start=target[0], symbol_end=ranges[target[0]],
                 instructions=len(target), bytes=4*len(target), branches=branches,
                 conditional=conditions, backward=backward, indirect=indirect,
                 sha256=digest(target), nearby=nearby)
@@ -181,6 +197,7 @@ def build_ir(args, build, sdk, run):
     selection = ('--only', args.only)
     if args.signature:
         selection = ('--signature', args.signature)
+    if args.signature or args.keep_boundary:
         # Use one build of the pass for transformation and independent
         # --explain verification on the identical, unmodified input IR.
         plugin = build.parent/'Audit.bundle'
@@ -192,19 +209,26 @@ def build_ir(args, build, sdk, run):
     else:
         build.mkdir()
         compiler, dialect = clang_source(args.source)
-        run(TOOLS/compiler, dialect, '-target', TARGET, '-isysroot', sdk, '-O2',
-            '-I', HERE, '-emit-llvm', '-S', args.source, '-o', build/'Scene.ll')
+        front = {}
+        flags = []
+        if args.keep_boundary:
+            flags.append('-fpass-plugin=' + str(plugin))
+            front = {'AURORA_CLANG_ANNOTATIONS': '1', 'AURORA_KEEP_BOUNDARY': 'baseline',
+                     'AURORA_SIGNATURE' if args.signature else 'AURORA_ONLY': selection[1]}
+        run(TOOLS/compiler, dialect, '-target', TARGET, '-isysroot', sdk, '-O2', *flags,
+            '-I', HERE, '-emit-llvm', '-S', args.source, '-o', build/'Scene.ll', settings=front)
         log = run(HERE/'aurora', build/'Scene.ll', build/'Result.ll',
                   *selection, settings=env)
     if args.signature:
         listing = run(HERE/'aurora', '--explain', build/'Scene.ll',
                       settings={'AURORA_PLUGIN': str(plugin)})
-        plugin.unlink()
         (build/'Functions.txt').write_text(listing)
         matches = [line.split('\t', 1)[0] for line in listing.splitlines()
                    if line.endswith('\tsignature=' + args.signature)]
         require(len(matches) == 1, 'cannot confirm a unique signature')
         args.only = matches[0]
+    if args.signature or args.keep_boundary:
+        plugin.unlink()
     require(log.count('source=only') == 1 and 'wrap=0' in log, 'unexpected selectors')
     run(TOOLS/'opt', '-S', '-passes=verify', build/'Scene.ll', '-o', build/'Normal.ll')
     before = definitions(build/'Normal.ll')
@@ -252,6 +276,10 @@ def audit(args, out):
                 print(proc.stdout.decode(errors='replace'), file=log)
             print('stderr:', proc.stderr.decode(errors='replace'), file=log)
         require(not proc.returncode, proc.stderr.decode(errors='replace') or 'failed: ' + str(cmd[0]))
+        if settings.get('AURORA_KEEP_BOUNDARY') == 'baseline':
+            matches = re.findall(rb'^Aurora boundary .+ directCalls=([1-9][0-9]*)$', proc.stderr, re.M)
+            require(len(matches) == 1, 'missing unique boundary confirmation')
+            args.direct_calls = int(matches[0])
         return proc.stdout if binary else proc.stdout.decode()
 
     require(run('uname', '-m').strip() == 'arm64', 'requires an Apple Silicon Mac')
@@ -261,6 +289,7 @@ def audit(args, out):
     build = out/'Build'
     before, after, stats = build_ir(args, build, sdk, run)
     report = dict(schema=1, demo=args.demo, symbol=args.only, signature=args.signature, defined=len(before), changed=[args.only], stats=stats,
+                  keep_boundary=args.keep_boundary, direct_calls=args.direct_calls,
                   target=TARGET, module=args.module, passes=args.passes, sub_ops=args.sub_ops, split_num=args.split_num,
                   ir_sha256={label: sha(defs[args.only].encode()) for label, defs in
                              [('Plain', before), ('Only', after)]},
@@ -297,7 +326,7 @@ def audit(args, out):
         if link:
             exe = folder/'Client'
             run(*link, archive, '-o', exe)
-            info['executable'] = machine(exe, folder/'linked', run, symbol, peers)
+            info['executable'] = machine(exe, folder/'linked', run, symbol, peers, linked=True)
             info['executable_bytes'] = exe.stat().st_size
             result = run(exe, binary=True, timeout=60)
             results.append(result)
@@ -329,7 +358,7 @@ def render(out, report):
     plain, only = report['builds'].values()
     comparison = report['comparison']
     heading = '相同' if comparison['archive']['target_equal'] else '不同'
-    md = ['# Aurora 0.17.0 · 单函数静态对照', '',
+    md = ['# Aurora 0.18.0 · 单函数静态对照', '',
           f'**静态库中目标符号的指令字节{heading}。** 统一使用同一份优化后的 IR 和同一后端。',
           f'共 {report["defined"]} 个原始函数定义，只有指定函数的 IR 发生变化，未增删函数。', '',
           '~~~text', *([report['signature']] if report['signature'] else []), report['symbol'], report['stats'].strip(), '~~~', '',
@@ -344,6 +373,14 @@ def render(out, report):
             md.append('|%s|%s|%d|%d|%d|%d|%d|%d|' % (title, kind, m['instructions'], m['bytes'],
                       m['branches'], m['conditional'], m['backward'], m['indirect']))
     md += ['', '## 对照与限制', '', '- 以 __text 的末地址为上限，不计入相邻的链接器桩。']
+    if report['keep_boundary']:
+        md.append(f'- 两个版本都在优化前仅为所选函数保留调用边界。优化后输入 IR 中仍有 {report["direct_calls"]} 处模块内直接调用。')
+        md.append('- 对照只衡量保留边界之后的变换，不包含禁止内联本身的开销。')
+        if report['runtime'] == 'matched':
+            for kind, info in report['builds'].items():
+                incoming = info['executable']['incoming']
+                md.append(f'- {kind}：函数外指向入口的 BL 有 {len(incoming["bl"])} 处，B 有 {len(incoming["b"])} 处。')
+            md.append('- BL 是直接调用，B 可能是尾调用。这里只统计静态位置，不能证明运行次数。')
     for layer, delta in comparison.items():
         n = len(report[layer+'_unchanged'])
         status = '相同' if delta['target_equal'] else '不同'

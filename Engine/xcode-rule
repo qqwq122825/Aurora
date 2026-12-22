@@ -33,6 +33,11 @@ case ${AURORA_MODE:-plain} in
     annotations) ;;
     *) fail 'AURORA_MODE must be plain, only, signature, caller, rules or annotations';;
 esac
+case ${AURORA_KEEP_BOUNDARY:-NO} in
+    YES) args+=(--keep-boundary);;
+    NO) ;;
+    *) fail 'AURORA_KEEP_BOUNDARY must be YES or NO';;
+esac
 # The compiler plugin runs on the build host even when targeting iOS.
 unset SDKROOT MACOSX_DEPLOYMENT_TARGET IPHONEOS_DEPLOYMENT_TARGET AURORA_PLUGIN
 export TOOLCHAINS=com.apple.dt.toolchain.XcodeDefault

@@ -18,7 +18,7 @@ if [[ $# -eq 2 && $1 == --build ]]; then
     exit
 fi
 unset AURORA_SIGNATURE AURORA_CALLER AURORA_ONLY AURORA_QUERY AURORA_SYMBOLS AURORA_RULES_FILE AURORA_ANNOTATIONS AURORA_CLANG_ANNOTATIONS
-if [[ $# -eq 2 && ( $1 == --list || $1 == --explain ) ]]; then
+if [[ $# -eq 2 && ( $1 == --list || $1 == --explain || $1 == --before-inline ) ]]; then
     work=$(mktemp -d "${TMPDIR:-/tmp}/aurora.XXXXXXXX")
     trap 'rm -rf "$work"' EXIT
     plugin=${AURORA_PLUGIN:-}

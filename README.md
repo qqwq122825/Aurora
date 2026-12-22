@@ -1,4 +1,4 @@
-# Aurora 0.17.0
+# Aurora 0.18.0
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -11,6 +11,7 @@ Aurora 是独立实现，兼容 [Hikari 的部分函数标记](https://github.co
 ```sh
 ./Aurora.command --version
 ./Aurora.command                     # 编译并运行 Swift 示例
+./Aurora.command --boundary         # 小型内联函数、声明标记及调用点验证
 ./Aurora.command --signatures       # Swift 和 C++ 重载、签名冲突及源码否定标记
 ./Aurora.command --simd              # Swift SIMD、C 向量与范围检查
 ./Aurora.command --sub               # 逐运算选择、乘法、SIMD 与整数边界回归
@@ -57,6 +58,32 @@ Debug 使用 Apple Clang；Release 只让 `Curve.c` 走 Aurora，默认只处理
 不安装插件、不改系统工具链。参见[接入说明和限制](Xcode/README.md)。
 
 ## 只选一个函数
+
+### 目标函数被编译器内联了怎么办？
+
+[Boundary.c](Engine/Tests/Boundary.c) 的 display 使用两个小函数。普通优化后，weighted 和 bias 都消失了。如果希望只保留 weighted 的调用，又不想给整个文件关闭优化，可以使用 **--keep-boundary**。它是 Aurora 扩展，默认关闭。
+
+~~~sh
+# 优化前可见的定义、直接调用数和 C++ 签名。再用 --explain 查询优化后的版本。
+./Engine/clang-module macosx Early Engine/Tests/Boundary.c --before-inline
+./Engine/clang-module macosx Late Engine/Tests/Boundary.c --explain
+
+# 只保留 weighted 的调用边界，其他函数仍按 -O2 优化
+./Engine/clang-module macosx Kept Engine/Tests/Boundary.c --keep-boundary \
+  --only weighted -enable-subobf --ir
+
+# 也可从一个 Hikari 风格的声明标记选择函数
+./Engine/clang-module macosx Marked Engine/Tests/BoundaryMarked.c --keep-boundary --ir
+
+# 指定 C++ 重载，检查对照组和变换组是否都还存在直接调用
+./Aurora.command --audit BoundaryAudit --source Engine/Tests/Boundary.cpp \
+  --signature 'Meter::weighted(unsigned int, unsigned int)' --keep-boundary \
+  --passes sub --run-client Engine/Tests/BoundaryClient.c
+~~~
+
+在 clang-module 中使用 **--only**、**--signature** 或恰好一个有效的源码标记目标。保留边界要求同一翻译单元内有来自其他函数的直接调用。遇到强制内联、多个自动目标、优化后调用全部消失或标记冲突，构建会失败。它不恢复已经被删掉的 IR，不适用于 Swift、跨文件调用、仅通过指针调用的函数或已有 IR 文件。
+
+对照模式让两个版本从相同的保留边界 IR 开始。检查报告里的 direct_calls（优化后直接调用位置数）及链接后 incoming.bl / incoming.b（指向入口的指令地址）。静态位置数不是实际运行次数。禁止内联可能改变调用者和性能；不能把这部分影响归因于后续的单函数变换。
 
 ### 按完整签名选择 Swift 或 C++ 重载
 

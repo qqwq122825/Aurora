@@ -4,13 +4,13 @@ set -euo pipefail
 export TOOLCHAINS=com.apple.dt.toolchain.XcodeDefault
 root=$(cd "$(dirname "$0")" && pwd -P)
 usage() {
-    echo 'usage: Engine/clang-module SDK NEW_DIRECTORY FILE.{c,cc,cpp,cxx,m,mm} [--caller SYMBOL | --only SYMBOL | --signature TEXT | --explain | --rules FILE | --plain] [--hikari-methods STEPS] [-mllvm FLAG | -enable-STEP] [-sub_ops=OP+OP] [-split_num=1..10] [-fw_times=1..4] [-fw_prob=0..100] [--ir] [--target ARCH MIN_OS]' >&2
+    echo 'usage: Engine/clang-module SDK NEW_DIRECTORY FILE.{c,cc,cpp,cxx,m,mm} [--caller SYMBOL | --only SYMBOL | --signature TEXT | --before-inline | --explain | --rules FILE | --plain] [--keep-boundary] [--hikari-methods STEPS] [-mllvm FLAG | -enable-STEP] [-sub_ops=OP+OP] [-split_num=1..10] [-fw_times=1..4] [-fw_prob=0..100] [--ir] [--target ARCH MIN_OS]' >&2
     exit 2
 }
 [[ $# -ge 3 ]] || usage
 sdk=$1; out=$2; src=$3; shift 3
 ir=no; selection=annotation; arch=; minOS=; legacy=
-unset AURORA_SIGNATURE AURORA_CALLER AURORA_ONLY AURORA_SYMBOLS AURORA_RULES_FILE
+unset AURORA_KEEP_BOUNDARY AURORA_SIGNATURE AURORA_CALLER AURORA_ONLY AURORA_SYMBOLS AURORA_RULES_FILE
 source "$root/hikari-options.sh"
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -36,6 +36,12 @@ while [[ $# -gt 0 ]]; do
         --caller)
             [[ $selection == annotation && -n ${2:-} && $2 != *$'\n'* ]] || usage
             export AURORA_CALLER=$2; selection=caller; shift 2;;
+        --keep-boundary)
+            [[ -z ${AURORA_KEEP_BOUNDARY+x} ]] || usage
+            export AURORA_KEEP_BOUNDARY=1; shift;;
+        --before-inline)
+            [[ $selection == annotation ]] || usage
+            selection=before-inline; shift;;
         --explain)
             [[ $selection == annotation ]] || usage
             selection=explain; shift;;
@@ -49,7 +55,10 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 hikari_select "$selection"
-if [[ $selection == explain ]]; then
+if [[ -n ${AURORA_KEEP_BOUNDARY:-} ]]; then
+    [[ $selection == only || $selection == annotation ]] || usage
+fi
+if [[ $selection == explain || $selection == before-inline ]]; then
     [[ $ir == no && -z $legacy && -z ${AURORA_SUB_OPS+x} && -z ${AURORA_SPLIT_NUM+x} && -z ${AURORA_FW_PROB+x} && -z ${AURORA_FW_TIMES+x} ]] || usage
 fi
 [[ -n $out && -f $src ]] || usage
@@ -100,9 +109,10 @@ if [[ -z $plugin ]]; then
     "$root/aurora" --build "$plugin"
 fi
 unset AURORA_QUERY AURORA_CLANG_ANNOTATIONS AURORA_ANNOTATIONS
-if [[ $selection == explain ]]; then
+if [[ $selection == explain || $selection == before-inline ]]; then
+    if [[ $selection == before-inline ]]; then flags+=(-Xclang -disable-llvm-passes); fi
     "$compiler" "${flags[@]}" "$dialect" -I "$root" -S -emit-llvm "$src" -o "$work/Module.ll"
-    AURORA_PLUGIN="$plugin" "$root/aurora" --explain "$work/Module.ll" > "$work/Functions.txt"
+    AURORA_PLUGIN="$plugin" "$root/aurora" "--$selection" "$work/Module.ll" > "$work/Functions.txt"
     cat "$work/Functions.txt"
     mkdir "$out"
     mv "$work/Module.ll" "$work/Functions.txt" "$out/"
@@ -116,6 +126,10 @@ if ! AURORA_CLANG_ANNOTATIONS=1 "$compiler" "${flags[@]}" "$dialect" -I "$root" 
     exit 1
 fi
 cat "$work/Aurora.log"
+if [[ -n ${AURORA_KEEP_BOUNDARY:-} ]]; then
+    grep -q '^Aurora boundary .* directCalls=[1-9]' "$work/Aurora.log" || {
+        echo '未确认调用边界，未发布目标文件。请重新构建插件。' >&2; exit 1; }
+fi
 grep -q "^Aurora .* source=${selection}$" "$work/Aurora.log" || {
     echo '未观察到编译期变换，未发布目标文件。' >&2; exit 1; }
 if [[ $ir == yes ]]; then

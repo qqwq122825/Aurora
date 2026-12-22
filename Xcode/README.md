@@ -31,6 +31,10 @@ Debug 使用 Apple Clang，不依赖 Homebrew LLVM。Release 需要完整 Xcode 
 如果改成 `AURORA_FUNCTION = original_curve`，默认步骤与其 `nosub` 标记冲突，构建应失败。
 这时 Products 中可能保留上一次成功构建的文件，不能把它当作本次的结果。
 
+### 可选：避免指定的小函数被内联
+
+在 Release 配置设 `AURORA_KEEP_BOUNDARY = YES`，搭配 only、signature 或单个有效的 annotations 目标。例如在隔离的工程副本中将规则与输入文件从 Curve.c 改为 Boundary.c，设置 `AURORA_MODE = only`、`AURORA_FUNCTION = weighted` 和 `AURORA_PASSES = sub`。日志应出现 `Aurora boundary weighted directCalls=1`。默认示例 marked_curve 由库外的客户端调用，不要为它开启此选项。Debug 保持关闭。
+
 ## 在其他静态库目标中使用
 
 1. 将 Aurora 源码放在工程可访问的位置。下面以 `$(SRCROOT)/Aurora` 为例。

@@ -1,9 +1,9 @@
 #!/bin/bash
 set -euo pipefail
-version=0.17.0
+version=0.18.0
 if [[ ${1:-} == --version ]]; then echo "aurora-swift-check $version"; exit 0; fi
-if [[ ${1:-} != --export && ${1:-} != --audit && $# -gt 1 ]]; then echo 'usage: Aurora.command [--version | --make-toolchain | --build-only | --plain | --numeric | --simd | --buffers | --signatures | --sub | --split | --fw | --clang | --hikari-methods | --xcode | --audit NEW_DIRECTORY [OPTIONS] | --export NEW_DIRECTORY]' >&2; exit 2; fi
-case ${1:-} in ''|--make-toolchain|--build-only|--plain|--numeric|--simd|--buffers|--signatures|--sub|--split|--fw|--clang|--hikari-methods|--xcode|--audit|--export) ;; *) echo 'Unknown option' >&2; exit 2;; esac
+if [[ ${1:-} != --export && ${1:-} != --audit && $# -gt 1 ]]; then echo 'usage: Aurora.command [--version | --make-toolchain | --build-only | --plain | --numeric | --simd | --buffers | --boundary | --signatures | --sub | --split | --fw | --clang | --hikari-methods | --xcode | --audit NEW_DIRECTORY [OPTIONS] | --export NEW_DIRECTORY]' >&2; exit 2; fi
+case ${1:-} in ''|--make-toolchain|--build-only|--plain|--numeric|--simd|--buffers|--boundary|--signatures|--sub|--split|--fw|--clang|--hikari-methods|--xcode|--audit|--export) ;; *) echo 'Unknown option' >&2; exit 2;; esac
 bin=$(cd "$(dirname "$0")" && pwd -P)
 root=$bin
 if [[ "$(basename "$0")" == aurora-swift-check ]]; then root="$bin/../aurora"; fi
@@ -18,6 +18,9 @@ if [[ ${1:-} == --xcode ]]; then
 fi
 if [[ ${1:-} == --hikari-methods ]]; then
     exec "$root/Engine/verify-methods.command"
+fi
+if [[ ${1:-} == --boundary ]]; then
+    exec python3 "$root/Engine/verify-boundary.py"
 fi
 if [[ ${1:-} == --signatures ]]; then
     exec python3 "$root/Engine/verify-signatures.py"

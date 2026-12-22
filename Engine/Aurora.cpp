@@ -1,4 +1,4 @@
-// Aurora 0.17.0: bounded numeric pipelines and local integer arithmetic edits.
+// Aurora 0.18.0: bounded numeric pipelines and local integer arithmetic edits.
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -1066,6 +1066,106 @@ bool readPlans(Module &M, SmallVectorImpl<Plan> &Work) {
   return !Work.empty() || fail("empty allowlist");
 }
 
+// Keep one live source boundary, not an entire translation unit. A
+// definition retained only by llvm.global.annotations is not a caller.
+unsigned directCallCount(Function &F) {
+  unsigned Count = 0;
+  for (Use &U : F.uses())
+    if (auto *Call = dyn_cast<CallBase>(U.getUser());
+        Call && Call->isCallee(&U) && Call->getFunction() != &F)
+      ++Count;
+  return Count;
+}
+
+Function *explicitTarget(Module &M) {
+  if (const char *Text = std::getenv("AURORA_SIGNATURE")) {
+    if (std::getenv("AURORA_ONLY")) {
+      M.getContext().emitError("choose --only or --signature, not both");
+      return nullptr;
+    }
+    return lookupSignature(M, Text);
+  }
+  if (const char *Name = std::getenv("AURORA_ONLY")) {
+    if (auto *F = lookupTarget(M, Name); F && !F->isDeclaration())
+      return F;
+    M.getContext().emitError("--only requires one exact defined IR symbol");
+  }
+  return nullptr;
+}
+
+bool hasExplicitTarget() {
+  return std::getenv("AURORA_SIGNATURE") || std::getenv("AURORA_ONLY");
+}
+
+static constexpr StringLiteral BoundaryKey("aurora.pending-boundary");
+
+struct KeepBoundaryPass : PassInfoMixin<KeepBoundaryPass> {
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+    auto reject = [&](StringRef Why) {
+      M.getContext().emitError(Twine("Aurora --keep-boundary: ") + Why);
+      return PreservedAnalyses::all();
+    };
+    if (std::getenv("AURORA_RULES_FILE") || std::getenv("AURORA_CALLER") ||
+        std::getenv("AURORA_SYMBOLS"))
+      return reject("expected one target or one active annotation");
+    Function *Chosen = nullptr;
+    if (hasExplicitTarget()) {
+      Chosen = explicitTarget(M);
+      if (!Chosen)
+        return PreservedAnalyses::all();
+    } else {
+      SourceMap Flags;
+      if (!readAnnotations(M, Flags, true))
+        return PreservedAnalyses::all();
+      for (auto &Entry : Flags) {
+        auto &S = Entry.second;
+        if (!(S.Enable & ~S.Disable))
+          continue;
+        if (Chosen)
+          return reject("multiple active annotations; use --only or --signature");
+        Chosen = Entry.first;
+      }
+      if (!Chosen)
+        return reject("no active annotation");
+    }
+    if (Chosen->hasFnAttribute(Attribute::AlwaysInline))
+      return reject("cannot override always_inline");
+    if (!directCallCount(*Chosen))
+      return reject("no direct caller before optimization");
+    if (llvm::any_of(M, [](Function &F) { return F.hasFnAttribute(BoundaryKey); }))
+      return reject("reserved boundary attribute already present");
+    Chosen->removeFnAttr(Attribute::InlineHint);
+    Chosen->addFnAttr(Attribute::NoInline);
+    Chosen->addFnAttr(BoundaryKey, Chosen->getName());
+    return PreservedAnalyses::none();
+  }
+};
+
+// Before publishing, verify that the same definition survived, was not
+// cloned, and still has a real call edge. Never force an unused definition
+// into the object. Remove the temporary compiler-only identity marker.
+bool confirmBoundary(Module &M, Function *Target) {
+  auto reject = [&](StringRef Why) {
+    M.getContext().emitError(Twine("Aurora --keep-boundary: ") + Why);
+    return false;
+  };
+  if (!Target || !Target->hasFnAttribute(BoundaryKey) ||
+      Target->getFnAttribute(BoundaryKey).getValueAsString() != Target->getName() ||
+      !Target->hasFnAttribute(Attribute::NoInline))
+    return reject("target boundary did not survive optimization");
+  for (auto &F : M)
+    if (&F != Target && F.hasFnAttribute(BoundaryKey))
+      return reject("multiple optimized copies of the selected definition");
+  auto N = directCallCount(*Target);
+  if (!N)
+    return reject("no direct caller after optimization");
+  Target->removeFnAttr(BoundaryKey);
+  errs() << "Aurora boundary ";
+  errs().write_escaped(Target->getName());
+  errs() << " directCalls=" << N << "\n";
+  return true;
+}
+
 struct AuroraPass : PassInfoMixin<AuroraPass> {
   explicit AuroraPass(bool Clang = false) : FromClang(Clang) {}
   bool FromClang;
@@ -1078,6 +1178,14 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
       for (auto &F : M) {
         if (F.isDeclaration())
           continue;
+        if (StringRef(Mode) == "before-inline") {
+          outs() << F.getName() << "\tdirectCalls=" << directCallCount(F)
+                 << "\talwaysInline=" << (F.hasFnAttribute(Attribute::AlwaysInline) ? "yes" : "no");
+          if (auto Text = displaySignature(F.getName()); !Text.empty())
+            outs() << "\tsignature=" << Text;
+          outs() << "\n";
+          continue;
+        }
         SmallVector<CallInst *, 4> Sites;
         StringRef Why = rejection(F);
         auto It = Vetoes.find(&F);
@@ -1119,21 +1227,14 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
       return PreservedAnalyses::all();
     }
     SmallVector<Plan> Work;
-    Function *Only = nullptr;
-    if (const char *Text = std::getenv("AURORA_SIGNATURE")) {
-      if (std::getenv("AURORA_ONLY")) {
-        M.getContext().emitError("choose --only or --signature, not both");
-        return PreservedAnalyses::all();
-      }
-      Only = lookupSignature(M, Text);
-      if (!Only)
-        return PreservedAnalyses::all();
-    } else if (const char *Name = std::getenv("AURORA_ONLY")) {
-      Only = lookupTarget(M, Name);
-      if (!Only || Only->isDeclaration()) {
-        M.getContext().emitError("--only requires one exact defined IR symbol");
-        return PreservedAnalyses::all();
-      }
+    Function *Only = explicitTarget(M);
+    if (hasExplicitTarget() && !Only)
+      return PreservedAnalyses::all();
+    const char *Boundary = FromClang ? std::getenv("AURORA_KEEP_BOUNDARY") : nullptr;
+    if (Boundary && StringRef(Boundary) == "baseline") {
+      // Static audit feeds this common optimized IR to both builds.
+      confirmBoundary(M, Only);
+      return PreservedAnalyses::none();
     }
     bool Rules = std::getenv("AURORA_RULES_FILE");
     const char *Caller = std::getenv("AURORA_CALLER");
@@ -1189,6 +1290,8 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
       for (const Plan &P : Work)
         consume(P.Fn);
     }
+    if (Boundary && !confirmBoundary(M, Work.size() == 1 ? Work.front().Fn : nullptr))
+      return PreservedAnalyses::none();
     for (Plan &P : Work)
       if (!validatePlan(M, P, Flags[P.Fn]))
         return PreservedAnalyses::none();
@@ -1347,11 +1450,16 @@ struct AuroraPass : PassInfoMixin<AuroraPass> {
 };
 } // namespace
 extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
-  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.17.0", [](PassBuilder &P) {
+  return {LLVM_PLUGIN_API_VERSION, "Aurora", "0.18.0", [](PassBuilder &P) {
             // Do not change an ordinary compilation just because the plugin
             // was loaded. The driver opts in only for this compiler process.
             if (const auto *A = std::getenv("AURORA_CLANG_ANNOTATIONS");
                 A && StringRef(A) == "1") {
+              if (std::getenv("AURORA_KEEP_BOUNDARY"))
+                P.registerPipelineStartEPCallback(
+                    [](ModulePassManager &PM, OptimizationLevel) {
+                      PM.addPass(KeepBoundaryPass());
+                    });
               P.registerOptimizerLastEPCallback([](ModulePassManager &PM,
                                                    OptimizationLevel,
                                                    ThinOrFullLTOPhase Phase) {
