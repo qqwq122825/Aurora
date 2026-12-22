@@ -47,6 +47,8 @@ ctest --test-dir .build/regression -V
 
 ## 复核已有的单函数报告
 
+[四组静态库的实际反编译对照](Docs/StaticReview.md)：只有 Swift 分段样例的控制流程明显更难跟读；从伪代码推断的规则仍通过了全部 65,536 个输入。文中附独立验证客户端和复跑命令。
+
 ```sh
 ./Aurora.command --review SingleFunctionAudit
 ```
