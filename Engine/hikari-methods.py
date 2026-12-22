@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Normalize explicitly reserved Objective-C directives in a temporary VFS overlay."""
+from collections import Counter
 import json
 import mmap
 import os
@@ -57,6 +58,20 @@ def syntax_nodes(file):
             require(data[start:start+7] == b'\n    {\n', 'unexpected declaration delimiter')
 
 
+# Clang locates the CallExpr. Inside those bounds accept only the two
+# literal punctuation tokens and C whitespace/comments, never directives,
+# line splicing, macro arguments or ignored preprocessor branches.
+TRIVIA = re.compile(rb'[ \t\v\f\r\n]+|//[^\r\n]*|/\*.*?\*/', re.S)
+
+
+def skip_trivia(raw, pos):
+    while True:
+        token = TRIVIA.match(raw, pos)
+        if not token:
+            return pos
+        pos = token.end()
+
+
 def span(call, source, text, name):
     rg = call['range']
     for p in [rg['begin'], rg['end']]:
@@ -66,15 +81,24 @@ def span(call, source, text, name):
                 name + ': calls must be spelled directly in the main source file')
     lo = rg['begin']['offset']
     hi = rg['end']['offset'] + rg['end']['tokLen']
-    require(re.fullmatch(name.encode() + rb'[ \t]*\([ \t]*\)', text[lo:hi]),
-            name + ': expected a literal single-line marker call')
-    return lo, hi
+    raw = text[lo:hi]
+    start = len(name)
+    opening = skip_trivia(raw, start)
+    require(0 <= lo < hi <= len(text) and raw.startswith(name.encode()) and
+            not re.search(rb'(?:\\|\?\?/)[ \t\v\f]*[\r\n]', raw) and
+            raw[opening:opening+1] == b'(' and raw.endswith(b')') and
+            skip_trivia(raw, opening + 1) == len(raw) - 1,
+            name + ': expected a literal empty marker call')
+    # Preserve comments and physical line endings (including CRLF). Keep
+    # the two trivia runs separate so adjacent comments cannot merge.
+    trivia = raw[start:opening] + b' ' + raw[opening+1:-1] + b' '
+    return lo, hi, trivia
 
 
 def normalize(source, text, nodes, reserved, plain):
     decls = {}
     edits = []
-    seen = set()
+    counts = Counter()
     for node, parents in nodes:
         kind = node.get('kind')
         name = node.get('name')
@@ -105,13 +129,11 @@ def normalize(source, text, nodes, reserved, plain):
                 parents[-1].get('castKind') == 'FunctionToPointerDecay' and
                 len(parents[-2]['inner']) == 1,
                 name + ': expected a standalone direct call in an Objective-C method')
-        lo, hi = span(parents[-2], source, text, name)
+        lo, hi, trivia = span(parents[-2], source, text, name)
         step = reserved[name]
         replacement = '((void)0)' if plain else '((void)__builtin_annotation(0, "aurora:' + step + '"))'
-        edits.append((lo, hi, replacement.encode()))
-        seen.add(name)
-    missing = set(reserved) - seen
-    require(not missing, 'no matching method call for ' + ', '.join(sorted(missing)))
+        edits.append((lo, hi, replacement.encode() + trivia))
+        counts[step] += 1
     chunks = []
     cursor = 0
     for lo, hi, replacement in sorted(edits):
@@ -119,7 +141,7 @@ def normalize(source, text, nodes, reserved, plain):
         chunks.extend((text[cursor:lo], replacement))
         cursor = hi
     chunks.append(text[cursor:])
-    return b''.join(chunks), len(edits)
+    return b''.join(chunks), counts
 
 
 def main():
@@ -137,10 +159,13 @@ def main():
                                             str(source)], stdout=f)
         require(result.returncode == 0, 'Clang could not parse the original source')
         try:
-            rewritten, count = normalize(source, text, syntax_nodes(f), reserved, mode == 'plain')
+            rewritten, counts = normalize(source, text, syntax_nodes(f), reserved, mode == 'plain')
         except (json.JSONDecodeError, UnicodeError, RecursionError) as exc:
             raise SystemExit('error: Aurora legacy methods: invalid Clang syntax tree: ' + str(exc))
     (work / 'syntax.json').unlink()
+    if mode != 'library':
+        missing = sorted(name for name, step in reserved.items() if not counts[step])
+        require(not missing, 'no matching method call for ' + ', '.join(missing))
     require(source.read_bytes() == text, 'source changed during analysis')
     staged = work / ('methods' + source.suffix)
     staged.write_bytes(rewritten)
@@ -148,7 +173,11 @@ def main():
     vfs = {'version': 0, 'use-external-names': False, 'roots': [
         {'type': 'file', 'name': str(source), 'external-contents': str(staged)}]}
     (work / 'methods.json').write_text(json.dumps(vfs))
-    print('hikari-methods: calls=%d flags=%d mode=%s' % (count, len(reserved), mode))
+    if mode == 'library':
+        # A shared declaration need not be used in every translation unit.
+        print(json.dumps(counts, sort_keys=True))
+    else:
+        print('hikari-methods: calls=%d flags=%d mode=%s' % (sum(counts.values()), len(reserved), mode))
 
 
 if __name__ == '__main__':

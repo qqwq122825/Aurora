@@ -1,4 +1,4 @@
-# Aurora 0.28.0
+# Aurora 0.29.0
 
 基于 LLVM 21 的函数级代码变换工具，支持 Swift、C、C++ 和 Objective-C。默认示例只处理 Swift 的 `PreviewCurve.level(_:)`，不改动系统编译器。
 
@@ -144,7 +144,23 @@ python3 Engine/verify-library.py
 
 - 产物是 `Plain/libAurora.a` 和 `Only/libAurora.a`，应用只链接其中一份。两份库来自同一次前端编译；先逐文件检查优化前后标记，汇总后再处理唯一目标。没有目标、多个目标、设置无效、外部定义重名（含弱定义）或目标对象字节没变时都不发布。需要使用一个未占用的输出目录。
 - 两份 `Selected.ll` 用于对照选中文件，要求定义集合一致、只有目标函数的 IR 函数体变化。其余文件各编译一次并复用对象，归档后逐项读回比对。成员按输入顺序编号，允许不同目录下的同名文件。`summary.json` 包含路径、成员名、对象与静态库 SHA-256。它不是 `--review` 的输入；同一对象内其他函数的机器码和链接后的布局仍需另做 `--audit`。对象不同也不代表代码明显更难读。
-- 使用 LLVM 21、`-O2`、C17/C++17，支持 `macosx`、`iphonesimulator` 和 `iphoneos`。`--objc-arc` 只对 `.m`、`.mm` 生效。使用函数注解或 `AuroraMarkers.h` 的方法标记，不自动转换旧式外部函数调用。暂不读取工程设置，不支持 LTO、Swift、手动指定变换或其他选择器。不会自动执行客户端。
+- 使用 LLVM 21、`-O2`、C17/C++17，支持 `macosx`、`iphonesimulator` 和 `iphoneos`。`--objc-arc` 只对 `.m`、`.mm` 生效。默认不转换外部函数调用；旧式标记需要显式声明清单。暂不读取工程设置，不支持 LTO、Swift、手动指定变换或其他选择器。不会自动执行客户端。
+
+### 多个文件共用一份 Hikari 旧式标记清单
+
+[MeterActive.m](Engine/Tests/MeterActive.m) 和 [MeterFixed.mm](Engine/Tests/MeterFixed.mm) 使用同一个 [声明头](Engine/Tests/MeterFlags.h)，无需在原项目中加入 Aurora 宏：
+
+```sh
+./Aurora.command --library macosx MeterLegacy --single-marked --objc-arc \
+  --hikari-methods sub,nosub \
+  Engine/Tests/MeterActive.m Engine/Tests/MeterFixed.mm
+cat MeterLegacy/summary.json
+```
+
+- `sub` 共出现两次，`nosub` 在第二个文件抵消该方法的 `sub`。只有 `+[ActiveMeter value:]` 生效。清单声明哪些名字是编译标记，不会把步骤自动应用到每个文件。未列出的 `hikari_other()` 仍需正常链接。
+- 每个保留名称都必须在本次列出的 **全部 .m / .mm 文件合计** 中至少有一次明确的标记调用。允许单个文件只使用部分名称或只包含声明。`summary.json` 中的 `hikari_methods` 记录归一化前的调用次数，`members` 逐个文件列出次数，不能把调用数当成目标数。单文件 `clang-module` 和 `--audit` 仍要求每项在当前文件中出现。
+- 只接受方法体顶层的直接空参数调用。允许跨行、空白、行注释和块注释，保留原文件名、行号和相对包含路径。不接受宏拼接、反斜杠续行、括号内预处理指令和取地址。C/C++ 文件不做方法替换。若归档成员仍定义或引用保留的 C 外部符号或相应的全局无参 C++ 函数，停止发布。工具无法识别未列入构建的外部实现，请勿保留真实业务函数名。
+- 用 `python3 Engine/verify-library.py` 对照原始代码和两版静态库，核对 `__LINE__`、`__FILE__`、普通调用数量、选择范围以及拒绝路径。
 
 ### 已有标记，只想按其中一个函数的设置编译
 

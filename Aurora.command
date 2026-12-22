@@ -1,8 +1,8 @@
 #!/bin/bash
 set -euo pipefail
-version=0.28.0
+version=0.29.0
 if [[ ${1:-} == --version ]]; then echo "aurora-swift-check $version"; exit 0; fi
-if [[ ${1:-} != --library && ${1:-} != --export && ${1:-} != --audit && ${1:-} != --review && $# -gt 1 ]]; then echo 'usage: Aurora.command [--version | --make-toolchain | --build-only | --plain | --numeric | --simd | --buffers | --local-split | --boundary | --signatures | --sub | --split | --fw | --clang | --hikari-methods | --xcode | --library SDK NEW_DIRECTORY --single-marked SOURCES... | --audit NEW_DIRECTORY [OPTIONS] | --review AUDIT_DIRECTORY [--scope] | --export NEW_DIRECTORY]' >&2; exit 2; fi
+if [[ ${1:-} != --library && ${1:-} != --export && ${1:-} != --audit && ${1:-} != --review && $# -gt 1 ]]; then echo 'usage: Aurora.command [--version | --make-toolchain | --build-only | --plain | --numeric | --simd | --buffers | --local-split | --boundary | --signatures | --sub | --split | --fw | --clang | --hikari-methods | --xcode | --library SDK NEW_DIRECTORY --single-marked [--hikari-methods STEPS] SOURCES... | --audit NEW_DIRECTORY [OPTIONS] | --review AUDIT_DIRECTORY [--scope] | --export NEW_DIRECTORY]' >&2; exit 2; fi
 case ${1:-} in ''|--make-toolchain|--build-only|--plain|--numeric|--simd|--buffers|--local-split|--boundary|--signatures|--sub|--split|--fw|--clang|--hikari-methods|--xcode|--library|--audit|--review|--export) ;; *) echo 'Unknown option' >&2; exit 2;; esac
 bin=$(cd "$(dirname "$0")" && pwd -P)
 root=$bin

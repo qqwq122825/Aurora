@@ -1,4 +1,4 @@
-AURORA   /   Swift + LLVM 21   ·   0.28.0
+AURORA   /   Swift + LLVM 21   ·   0.29.0
 适用于 macOS 的源码预览，独立实现，不是 Hikari 的完整移植版。
 
 01  只处理一个函数（推荐）
@@ -217,7 +217,12 @@ vectorSub 是已替换的向量指令数，计入 sub 总数；为零时不显�
   ./Engine/clang-module macosx GaugeScan Engine/Tests/Exclusions.m --hikari-methods sub,nosub,split,nosplit,nofla,nofw,nobcf,nofco,noindibr,nostrenc --explain
 Functions.txt 按方法列出有效正向标记 sourceSteps、已禁用项 excluded 和本来就不可用的禁用项 inactiveExclusions。
 unsupported 表示存在已知但尚未实现的正向函数注解。查询不生成对象；输出 IR 保留编译标记。
-列出的每一项都必须在这个文件中有直接标记调用。使用 extern void hikari_sub(void); 这类全局声明，
+多个源文件共享声明时，可显式使用库模式：
+  ./Aurora.command --library macosx MeterLegacy --single-marked --objc-arc --hikari-methods sub,nosub Engine/Tests/MeterActive.m Engine/Tests/MeterFixed.mm
+库模式以列出的全部 .m / .mm 文件合计检查保留名称，允许单个文件没有标记。
+summary.json 的 hikari_methods 记录调用次数，示例 sub=2、nosub=1，只有 +[ActiveMeter value:] 生效。
+方法调用允许跨行、空白、行注释和块注释，但不能有反斜杠续行或括号内预处理指令。
+单文件模式下，列出的每一项都必须在这个文件中有直接标记调用。使用 extern void hikari_sub(void); 这类全局声明，
 在方法体最外层写独立的 hikari_sub(); 调用。旧版 .m 也可写 extern void hikari_sub();，但调用仍不可传参。
 不要用同名普通业务函数，特别是签名一致而在其他
 文件中实现的外部函数：启用这个选项即明确把列出的名称指定为编译指令。
